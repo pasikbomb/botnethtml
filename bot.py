@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import re
+import socket
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 
@@ -155,9 +156,238 @@ REPORT_TEMPLATES = {
 }
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-HOTMAIL_DOMAINS = {"hotmail.com", "outlook.com", "live.com", "msn.com", "hotmail.co.uk"}
-
 LINE = "━━━━━━━━━━━━━━━━━━━━"
+
+# ---------- SMTP-маршрутизация ----------
+
+# Microsoft-домены (все региональные варианты)
+MS_DOMAINS = {
+    "hotmail.com", "outlook.com", "live.com", "msn.com",
+    "hotmail.co.uk", "hotmail.it", "live.it", "outlook.it",
+    "hotmail.fr", "live.fr", "outlook.fr",
+    "hotmail.de", "live.de", "outlook.de",
+    "hotmail.es", "live.es", "outlook.es",
+    "hotmail.com.br", "live.com.br", "outlook.com.br",
+    "hotmail.ru", "live.ru", "outlook.ru",
+    "hotmail.be", "live.be", "outlook.be",
+    "hotmail.nl", "live.nl", "outlook.nl",
+    "hotmail.pl", "live.pl", "outlook.pl",
+    "hotmail.pt", "live.pt", "outlook.pt",
+    "hotmail.ch", "live.ch", "outlook.ch",
+    "hotmail.at", "live.at", "outlook.at",
+    "hotmail.se", "live.se", "outlook.se",
+    "hotmail.dk", "live.dk", "outlook.dk",
+    "hotmail.no", "live.no", "outlook.no",
+    "hotmail.fi", "live.fi", "outlook.fi",
+    "hotmail.gr", "live.gr", "outlook.gr",
+    "hotmail.com.tr", "live.com.tr", "outlook.com.tr",
+    "hotmail.com.au", "live.com.au", "outlook.com.au",
+    "hotmail.ca", "live.ca", "outlook.ca",
+    "hotmail.co.jp", "live.jp", "outlook.jp",
+    "hotmail.co.kr", "live.co.kr", "outlook.co.kr",
+    "hotmail.com.hk", "live.hk", "outlook.hk",
+    "hotmail.com.tw", "live.tw", "outlook.tw",
+    "hotmail.sg", "live.sg", "outlook.sg",
+    "hotmail.in", "live.in", "outlook.in",
+    "hotmail.com.mx", "live.com.mx", "outlook.com.mx",
+    "hotmail.com.ar", "live.com.ar", "outlook.com.ar",
+    "hotmail.cl", "live.cl", "outlook.cl",
+    "hotmail.co", "live.co", "outlook.co",
+    "hotmail.pe", "live.pe", "outlook.pe",
+    "hotmail.com.ua", "live.com.ua", "outlook.com.ua",
+    "hotmail.kz", "live.kz", "outlook.kz",
+    "hotmail.by", "live.by", "outlook.by",
+    "hotmail.az", "live.az", "outlook.az",
+    "hotmail.ge", "live.ge", "outlook.ge",
+    "hotmail.am", "live.am", "outlook.am",
+    "hotmail.lt", "live.lt", "outlook.lt",
+    "hotmail.lv", "live.lv", "outlook.lv",
+    "hotmail.ee", "live.ee", "outlook.ee",
+    "hotmail.cz", "live.cz", "outlook.cz",
+    "hotmail.sk", "live.sk", "outlook.sk",
+    "hotmail.hu", "live.hu", "outlook.hu",
+    "hotmail.ro", "live.ro", "outlook.ro",
+    "hotmail.bg", "live.bg", "outlook.bg",
+    "hotmail.hr", "live.hr", "outlook.hr",
+    "hotmail.rs", "live.rs", "outlook.rs",
+    "hotmail.si", "live.si", "outlook.si",
+    "hotmail.ba", "live.ba", "outlook.ba",
+    "hotmail.mk", "live.mk", "outlook.mk",
+    "hotmail.al", "live.al", "outlook.al",
+    "hotmail.ie", "live.ie", "outlook.ie",
+    "hotmail.is", "live.is", "outlook.is",
+    "hotmail.lu", "live.lu", "outlook.lu",
+    "hotmail.li", "live.li", "outlook.li",
+    "hotmail.mc", "live.mc", "outlook.mc",
+    "hotmail.ad", "live.ad", "outlook.ad",
+    "hotmail.sm", "live.sm", "outlook.sm",
+    "hotmail.va", "live.va", "outlook.va",
+    "hotmail.me", "live.me", "outlook.me",
+    "hotmail.cy", "live.cy", "outlook.cy",
+    "hotmail.mt", "live.mt", "outlook.mt",
+    "hotmail.fo", "live.fo", "outlook.fo",
+    "hotmail.gl", "live.gl", "outlook.gl",
+    "hotmail.gi", "live.gi", "outlook.gi",
+    "hotmail.im", "live.im", "outlook.im",
+    "hotmail.je", "live.je", "outlook.je",
+    "hotmail.gg", "live.gg", "outlook.gg",
+    "hotmail.co.il", "live.co.il", "outlook.co.il",
+    "hotmail.ir", "live.ir", "outlook.ir",
+    "hotmail.iq", "live.iq", "outlook.iq",
+    "hotmail.sa", "live.sa", "outlook.sa",
+    "hotmail.ae", "live.ae", "outlook.ae",
+    "hotmail.qa", "live.qa", "outlook.qa",
+    "hotmail.kw", "live.kw", "outlook.kw",
+    "hotmail.bh", "live.bh", "outlook.bh",
+    "hotmail.om", "live.om", "outlook.om",
+    "hotmail.jo", "live.jo", "outlook.jo",
+    "hotmail.lb", "live.lb", "outlook.lb",
+    "hotmail.sy", "live.sy", "outlook.sy",
+    "hotmail.eg", "live.eg", "outlook.eg",
+    "hotmail.ma", "live.ma", "outlook.ma",
+    "hotmail.dz", "live.dz", "outlook.dz",
+    "hotmail.tn", "live.tn", "outlook.tn",
+    "hotmail.ly", "live.ly", "outlook.ly",
+    "hotmail.sd", "live.sd", "outlook.sd",
+    "hotmail.et", "live.et", "outlook.et",
+    "hotmail.ke", "live.ke", "outlook.ke",
+    "hotmail.tz", "live.tz", "outlook.tz",
+    "hotmail.ug", "live.ug", "outlook.ug",
+    "hotmail.ng", "live.ng", "outlook.ng",
+    "hotmail.gh", "live.gh", "outlook.gh",
+    "hotmail.za", "live.za", "outlook.za",
+    "hotmail.com.ng", "live.com.ng", "outlook.com.ng",
+    "hotmail.co.za", "live.co.za", "outlook.co.za",
+    "hotmail.co.ke", "live.co.ke", "outlook.co.ke",
+    "hotmail.co.tz", "live.co.tz", "outlook.co.tz",
+    "hotmail.co.ug", "live.co.ug", "outlook.co.ug",
+    "hotmail.co.zw", "live.co.zw", "outlook.co.zw",
+    "hotmail.co.bw", "live.co.bw", "outlook.co.bw",
+    "hotmail.co.zm", "live.co.zm", "outlook.co.zm",
+    "hotmail.co.mz", "live.co.mz", "outlook.co.mz",
+    "hotmail.co.ao", "live.co.ao", "outlook.co.ao",
+    "hotmail.co.ma", "live.co.ma", "outlook.co.ma",
+    "hotmail.co.id", "live.co.id", "outlook.co.id",
+    "hotmail.com.my", "live.com.my", "outlook.com.my",
+    "hotmail.com.ph", "live.com.ph", "outlook.com.ph",
+    "hotmail.com.vn", "live.com.vn", "outlook.com.vn",
+    "hotmail.co.th", "live.co.th", "outlook.co.th",
+    "hotmail.com.bd", "live.com.bd", "outlook.com.bd",
+    "hotmail.com.pk", "live.com.pk", "outlook.com.pk",
+    "hotmail.lk", "live.lk", "outlook.lk",
+    "hotmail.np", "live.np", "outlook.np",
+    "hotmail.mn", "live.mn", "outlook.mn",
+    "hotmail.kh", "live.kh", "outlook.kh",
+    "hotmail.la", "live.la", "outlook.la",
+    "hotmail.mm", "live.mm", "outlook.mm",
+    "hotmail.cn", "live.cn", "outlook.cn",
+}
+
+GMAIL_DOMAINS = {"gmail.com", "googlemail.com"}
+MAILRU_DOMAINS = {"mail.ru", "inbox.ru", "list.ru", "bk.ru", "internet.ru", "mail.ua"}
+YANDEX_DOMAINS = {"yandex.ru", "yandex.com", "yandex.ua", "yandex.by", "yandex.kz", "ya.ru", "narod.ru"}
+UKR_DOMAINS = {"ukr.net", "i.ua", "meta.ua", "email.ua", "online.ua"}
+ICLOUD_DOMAINS = {"icloud.com", "me.com", "mac.com"}
+YAHOO_DOMAINS = {"yahoo.com", "yahoo.co.uk", "yahoo.fr", "yahoo.de", "yahoo.it", "yahoo.es", "ymail.com", "rocketmail.com"}
+PROTON_DOMAINS = {"protonmail.com", "proton.me", "pm.me"}
+GMX_DOMAINS = {"gmx.com", "gmx.net", "gmx.de", "gmx.at", "gmx.ch"}
+ZOHO_DOMAINS = {"zoho.com", "zohomail.com"}
+RAMBLER_DOMAINS = {"rambler.ru", "lenta.ru", "ro.ru", "autorambler.ru", "myrambler.ru", "r0.ru"}
+META_DOMAINS = {"facebook.com", "fb.com", "instagram.com"}
+SEZNAM_DOMAINS = {"seznam.cz", "email.cz", "post.cz"}
+MAILCOM_DOMAINS = {"mail.com", "email.com", "usa.com", "myself.com", "consultant.com", "accountant.com", "engineer.com", "doctor.com", "lawyer.com", "techie.com", "programmer.net", "cheerful.com", "safrica.com", "africa.com", "asia.com", "europe.com", "post.com", "gardener.com", "artlover.com", "contractor.net", "technologist.com", "realestate.com", "snake.com", "quiz.com", "games.com", "music.com", "sports.com", "travel.com", "finance.com", "career.com", "fitness.com", "cooking.com", "hobby.com", "science.com", "tech.com", "business.com", "shop.com", "news.com", "blog.com", "photo.com", "video.com", "film.com", "book.com", "auto.com", "moto.com", "bike.com", "run.com", "swim.com", "ski.com", "surf.com", "dance.com", "sing.com", "play.com", "work.com", "home.com", "family.com", "kids.com", "pet.com", "dog.com", "cat.com", "fish.com", "bird.com", "horse.com", "farm.com", "garden.com", "cook.com", "bake.com", "brew.com", "wine.com", "beer.com", "tea.com", "coffee.com", "food.com", "pizza.com", "burger.com", "sushi.com", "cake.com", "candy.com", "chocolate.com", "fruit.com", "veg.com", "meat.com", "bread.com", "milk.com", "cheese.com", "butter.com", "egg.com", "sugar.com", "salt.com", "pepper.com", "spice.com", "herb.com", "oil.com", "vinegar.com", "sauce.com", "soup.com", "salad.com", "sandwich.com", "burger.net", "pizza.net", "sushi.net", "taco.net", "pasta.net", "noodle.net", "rice.net", "bean.net", "corn.net", "wheat.net", "rye.net", "oat.net", "barley.net", "malt.net", "hop.net", "grape.net", "apple.net", "pear.net", "plum.net", "peach.net", "cherry.net", "berry.net", "melon.net", "kiwi.net", "mango.net", "lemon.net", "lime.net", "orange.net", "banana.net", "pineapple.net", "coconut.net", "almond.net", "walnut.net", "pecan.net", "cashew.net", "pistachio.net", "hazelnut.net", "peanut.net"}
+
+# Сводная таблица: domain -> (host, port, use_tls)
+SMTP_ROUTES = {}
+for d in MS_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp-mail.outlook.com", 587, True)
+for d in GMAIL_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.gmail.com", 587, True)
+for d in MAILRU_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.mail.ru", 465, True)
+for d in YANDEX_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.yandex.ru", 465, True)
+for d in UKR_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.ukr.net", 465, True)
+for d in ICLOUD_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.mail.me.com", 587, True)
+for d in YAHOO_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.mail.yahoo.com", 587, True)
+for d in PROTON_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.protonmail.ch", 587, True)
+for d in GMX_DOMAINS:
+    SMTP_ROUTES[d] = ("mail.gmx.com", 587, True)
+for d in ZOHO_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.zoho.com", 587, True)
+for d in RAMBLER_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.rambler.ru", 465, True)
+for d in META_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.facebook.com", 587, True)
+for d in SEZNAM_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.seznam.cz", 465, True)
+for d in MAILCOM_DOMAINS:
+    SMTP_ROUTES[d] = ("smtp.mail.com", 587, True)
+
+# Домены, которые требуют OAuth2 / app password и не пройдут по обычному паролю
+OAUTH_REQUIRED_DOMAINS = MS_DOMAINS | GMAIL_DOMAINS | YAHOO_DOMAINS | ICLOUD_DOMAINS
+
+# Домены, которые точно не поддерживают basic auth
+NO_BASIC_AUTH_DOMAINS = {"gmail.com", "googlemail.com"} | MS_DOMAINS | YAHOO_DOMAINS | ICLOUD_DOMAINS
+
+
+def smtp_for_email(email, explicit_host=None, explicit_port=None):
+    domain = email.rsplit("@", 1)[-1].lower()
+    if explicit_host:
+        return explicit_host, explicit_port or 587, True
+    if domain in SMTP_ROUTES:
+        return SMTP_ROUTES[domain]
+    # fallback по префиксу для региональных Microsoft-доменов
+    if domain.startswith(("hotmail.", "outlook.", "live.", "msn.")):
+        return "smtp-mail.outlook.com", 587, True
+    return f"smtp.{domain}", 587, True
+
+
+def classify_smtp_error(exc) -> tuple[str, bool]:
+    """Возвращает (код_ошибки, можно_ли_ретраить)."""
+    text = str(exc).lower()
+    if isinstance(exc, socket.gaierror) or "name or service not known" in text or "nodename nor servname" in text or "getaddrinfo failed" in text:
+        return ("dns", False)
+    if isinstance(exc, aiosmtplib.SMTPAuthenticationError) or "authentication" in text or "auth" in text and "failed" in text:
+        return ("auth", False)
+    if "app password" in text or "application-specific" in text or "oauth" in text or "basic authentication" in text or "login denied" in text:
+        return ("auth_oauth", False)
+    if "timeout" in text or "timed out" in text:
+        return ("timeout", True)
+    if "connection refused" in text or "connection reset" in text or "server disconnected" in text:
+        return ("conn", True)
+    if "starttls" in text or "ssl" in text or "certificate" in text or "tls" in text:
+        return ("tls", False)
+    if "too many" in text or "rate limit" in text or "quota" in text or "temporarily" in text:
+        return ("rate", True)
+    if "recipient" in text or "mailbox" in text or "554" in text or "550" in text:
+        return ("rejected", False)
+    return ("other", True)
+
+
+def clean_text(value) -> str:
+    if value is None:
+        return ""
+    s = str(value)
+    return "".join(
+        ch for ch in s
+        if ch != "\x00" and (ch >= " " or ch in "\n\t")
+    ).strip()
+
+
+def decode_bytes(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-16", "cp1251", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            if "\x00" not in text:
+                return text
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace").replace("\x00", "")
 
 
 class ReportFlow(StatesGroup):
@@ -237,42 +467,6 @@ def escape(value):
     return html_escape(str(value or ""))
 
 
-def clean_text(value) -> str:
-    if value is None:
-        return ""
-    s = str(value)
-    return "".join(
-        ch for ch in s
-        if ch != "\x00" and (ch >= " " or ch in "\n\t")
-    ).strip()
-
-
-def decode_bytes(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-16", "cp1251", "latin-1"):
-        try:
-            text = raw.decode(enc)
-            if "\x00" not in text:
-                return text
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace").replace("\x00", "")
-
-
-def smtp_for_email(email, explicit_host=None, explicit_port=None):
-    domain = email.rsplit("@", 1)[-1].lower()
-    if explicit_host:
-        return explicit_host, explicit_port or 587
-    if domain in HOTMAIL_DOMAINS:
-        return "smtp-mail.outlook.com", 587
-    if domain == "gmail.com":
-        return "smtp.gmail.com", 587
-    if domain == "mail.ru":
-        return "smtp.mail.ru", 465
-    if domain == "yandex.ru":
-        return "smtp.yandex.ru", 465
-    return f"smtp.{domain}", 587
-
-
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -297,6 +491,7 @@ async def init_db():
             ("sent_at", "TEXT"),
             ("send_status", "TEXT NOT NULL DEFAULT 'draft'"),
             ("send_error", "TEXT"),
+            ("send_error_code", "TEXT"),
         ):
             if col not in rcols:
                 await db.execute(f"ALTER TABLE reports ADD COLUMN {col} {ddl}")
@@ -346,6 +541,8 @@ async def init_db():
             ("status", "TEXT NOT NULL DEFAULT 'free'"),
             ("last_used_at", "TEXT"),
             ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_error", "TEXT"),
+            ("last_error_code", "TEXT"),
         ):
             if col not in ecols:
                 await db.execute(f"ALTER TABLE emails ADD COLUMN {col} {ddl}")
@@ -492,15 +689,15 @@ def parse_email_lines(text: str):
         if not email or not password or not EMAIL_RE.match(email):
             bad.append(f"строка {i}: некорректный email/пароль")
             continue
-        h, p = smtp_for_email(email, host, port)
-        good.append((email, password, h, p))
+        h, p, tls = smtp_for_email(email, host, port)
+        good.append((email, password, h, p, tls))
     return good, bad
 
 
 async def add_emails(pairs, added_by):
     added, skipped = 0, 0
     async with aiosqlite.connect(DB_PATH) as db:
-        for email, password, host, port in pairs:
+        for email, password, host, port, tls in pairs:
             email = clean_text(email)
             password = clean_text(password)
             host = clean_text(host or "")
@@ -509,9 +706,9 @@ async def add_emails(pairs, added_by):
                 continue
             try:
                 await db.execute(
-                    "INSERT INTO emails (email, password, smtp_host, smtp_port, added_by, added_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (email, password, host, port, added_by,
+                    "INSERT INTO emails (email, password, smtp_host, smtp_port, use_tls, added_by, added_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (email, password, host, port, 1 if tls else 0, added_by,
                      datetime.now(timezone.utc).isoformat(timespec="seconds")),
                 )
                 added += 1
@@ -563,18 +760,19 @@ async def pick_free_email():
     return row
 
 
-async def mark_email(email_id, ok):
+async def mark_email(email_id, ok, error_code=None, error_text=None):
     async with aiosqlite.connect(DB_PATH) as db:
         if ok:
             await db.execute(
-                "UPDATE emails SET status='used', last_used_at=? WHERE id=?",
+                "UPDATE emails SET status='used', last_used_at=?, last_error=NULL, last_error_code=NULL WHERE id=?",
                 (datetime.now(timezone.utc).isoformat(timespec="seconds"), email_id),
             )
         else:
             await db.execute(
-                "UPDATE emails SET fail_count = fail_count + 1, "
+                "UPDATE emails SET fail_count = fail_count + 1, last_error=?, last_error_code=?, "
                 "status = CASE WHEN fail_count + 1 >= 3 THEN 'failed' ELSE status END "
-                "WHERE id=?", (email_id,),
+                "WHERE id=?",
+                (error_text, error_code, email_id),
             )
         await db.commit()
 
@@ -587,26 +785,39 @@ async def send_one_report(report_id):
         )
         report = await cur.fetchone()
     if not report:
-        return False, "обращение не найдено"
+        return False, "обращение не найдено", "not_found"
     email_row = await pick_free_email()
     if not email_row:
-        return False, "нет свободных почт"
+        return False, "нет свободных почт", "no_email"
     email_id, email, password, host, port, use_tls = email_row
     try:
         await send_report_email((email, password, host, port, use_tls), report)
-        ok, err = True, None
+        ok, err, code = True, None, None
     except Exception as e:
-        ok, err = False, str(e)
-    await mark_email(email_id, ok)
+        ok = False
+        code, retryable = classify_smtp_error(e)
+        err = f"{code}: {e}"
+        # если ошибка необратимая (dns/auth/tls), сразу помечаем почту failed
+        if not retryable:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute(
+                    "UPDATE emails SET status='failed', fail_count = fail_count + 1, "
+                    "last_error=?, last_error_code=? WHERE id=?",
+                    (err, code, email_id),
+                )
+                await db.commit()
+            email_id = None  # mark_email не вызываем
+    if email_id is not None:
+        await mark_email(email_id, ok, code, err)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "UPDATE reports SET sent_from=?, sent_at=?, send_status=?, send_error=? WHERE id=?",
+            "UPDATE reports SET sent_from=?, sent_at=?, send_status=?, send_error=?, send_error_code=? WHERE id=?",
             (email if ok else None,
              datetime.now(timezone.utc).isoformat(timespec="seconds") if ok else None,
-             "sent" if ok else "failed", err, report_id),
+             "sent" if ok else "failed", err, code, report_id),
         )
         await db.commit()
-    return ok, err
+    return ok, err, code
 
 
 @dp.message(CommandStart())
@@ -722,7 +933,7 @@ async def confirm_report(callback: CallbackQuery, state: FSMContext):
         f"Черновик №{report_id} сохранён. Ищу свободную почту и отправляю на "
         "<code>abuse@telegram.org</code>."
     )
-    ok, err = await send_one_report(report_id)
+    ok, err, code = await send_one_report(report_id)
     if ok:
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute(
@@ -742,6 +953,7 @@ async def confirm_report(callback: CallbackQuery, state: FSMContext):
         text = (
             "<b>⚠️ Обращение сохранено, но не отправлено</b>\n" + LINE + "\n"
             f"<b>№:</b> {report_id}\n"
+            f"<b>Код ошибки:</b> <code>{escape(code or 'other')}</code>\n"
             f"<b>Причина:</b> <code>{escape(err or 'неизвестно')}</code>\n\n"
             "Проверьте почты в админ-панели или попробуйте позже."
         )
@@ -953,13 +1165,15 @@ async def admin_panel(callback: CallbackQuery, state: FSMContext):
         emails_total = (await cur.fetchone())[0]
         cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='free'")
         free_total = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='failed'")
+        failed_emails = (await cur.fetchone())[0]
 
     await callback.message.edit_text(
         "<b>⚙️ Панель администратора</b>\n" + LINE + "\n"
         f"📋 Обращений: <b>{total}</b>\n"
         f"✅ Отправлено: <b>{sent}</b>\n"
         f"⚠️ Ошибок: <b>{failed}</b>\n\n"
-        f"📬 Почты: <b>{emails_total}</b> (свободных: <b>{free_total}</b>)",
+        f"📬 Почты: <b>{emails_total}</b> · свободных: <b>{free_total}</b> · failed: <b>{failed_emails}</b>",
         reply_markup=admin_menu(),
     )
     await callback.answer()
@@ -1048,7 +1262,7 @@ async def admin_reports(callback: CallbackQuery):
         return
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
-            SELECT id, user_id, category, target, created_at, send_status
+            SELECT id, user_id, category, target, created_at, send_status, send_error_code
             FROM reports ORDER BY id DESC LIMIT 15
         """)
         rows = await cur.fetchall()
@@ -1057,9 +1271,9 @@ async def admin_reports(callback: CallbackQuery):
         body = "Пока нет обращений."
     else:
         body = "\n\n".join(
-            f"<b>№{r[0]}</b> · user {r[1]} · {escape(r[5])}\n"
-            f"{CATEGORY_SHORT.get(r[2], r[2])} → {escape(r[3])}\n"
-            f"<i>{escape(r[4])}</i>"
+            f"<b>№{r[0]}</b> · user {r[1]} · {escape(r[5])}"
+            + (f" · <code>{escape(r[6])}</code>" if r[6] else "")
+            + f"\n{CATEGORY_SHORT.get(r[2], r[2])} → {escape(r[3])}\n<i>{escape(r[4])}</i>"
             for r in rows
         )
     await callback.message.edit_text(
@@ -1195,13 +1409,19 @@ async def admin_email_stats(callback: CallbackQuery):
         top = await cur.fetchall()
         cur = await db.execute("SELECT status, COUNT(*) FROM emails GROUP BY status")
         statuses = await cur.fetchall()
+        cur = await db.execute(
+            "SELECT last_error_code, COUNT(*) FROM emails WHERE last_error_code IS NOT NULL GROUP BY last_error_code"
+        )
+        errcodes = await cur.fetchall()
     top_text = "\n".join(f"• {escape(d)} — {c}" for d, c in top) or "—"
     stat_text = " · ".join(f"{escape(s)}: {c}" for s, c in statuses) or "—"
+    err_text = " · ".join(f"{escape(c or 'other')}: {n}" for c, n in errcodes) or "—"
     await callback.message.edit_text(
         "<b>📊 Статистика почт</b>\n" + LINE + "\n"
         f"📬 Всего: <b>{total}</b>\n"
         f"🌐 Доменов: <b>{domains}</b>\n"
-        f"📌 Статусы: {stat_text}\n\n"
+        f"📌 Статусы: {stat_text}\n"
+        f"❗ Ошибки: {err_text}\n\n"
         "<b>Топ доменов:</b>\n" + top_text,
         reply_markup=back_to_admin(),
     )
@@ -1215,13 +1435,15 @@ async def admin_free_emails(callback: CallbackQuery):
         return
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT email, status, fail_count, last_used_at FROM emails "
-            "ORDER BY status, last_used_at NULLS FIRST LIMIT 30"
+            "SELECT email, status, fail_count, last_used_at, last_error_code "
+            "FROM emails ORDER BY status, last_used_at NULLS FIRST LIMIT 30"
         )
         rows = await cur.fetchall()
     body = "\n".join(
-        f"• {escape(e)} — <b>{escape(s)}</b> · fail={f} · {escape(t or '—')}"
-        for e, s, f, t in rows
+        f"• {escape(e)} — <b>{escape(s)}</b> · fail={f}"
+        + (f" · {escape(c)}" if c else "")
+        + f" · {escape(t or '—')}"
+        for e, s, f, t, c in rows
     ) or "—"
     await callback.message.edit_text(
         "<b>📬 Почты (до 30)</b>\n" + LINE + "\n" + body,
@@ -1237,15 +1459,16 @@ async def admin_send_log(callback: CallbackQuery):
         return
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT id, send_status, sent_from, sent_at, send_error "
+            "SELECT id, send_status, sent_from, sent_at, send_error, send_error_code "
             "FROM reports WHERE send_status != 'draft' ORDER BY id DESC LIMIT 30"
         )
         rows = await cur.fetchall()
     body = "\n\n".join(
-        f"<b>№{r[0]}</b> · {escape(r[1])}\n"
-        f"   почта: {escape(r[2] or '—')}\n"
-        f"   время: {escape(r[3] or '—')}\n"
-        f"   ошибка: {escape(r[4] or '—')}"
+        f"<b>№{r[0]}</b> · {escape(r[1])}"
+        + (f" · <code>{escape(r[5])}</code>" if r[5] else "")
+        + f"\n   почта: {escape(r[2] or '—')}"
+        + f"\n   время: {escape(r[3] or '—')}"
+        + f"\n   ошибка: {escape(r[4] or '—')}"
         for r in rows
     ) or "Пока нет отправок."
     await callback.message.edit_text(
@@ -1307,10 +1530,12 @@ async def admin_command(message: Message, state: FSMContext):
         emails_total = (await cur.fetchone())[0]
         cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='free'")
         free_total = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='failed'")
+        failed_emails = (await cur.fetchone())[0]
     await message.answer(
         f"<b>⚙️ Админ-панель</b>\n" + LINE + "\n"
         f"📋 Обращений: {total}\n"
-        f"📬 Почты: {emails_total} (свободных: {free_total})",
+        f"📬 Почты: {emails_total} (свободных: {free_total}, failed: {failed_emails})",
         reply_markup=admin_menu(),
     )
 

@@ -237,6 +237,27 @@ def escape(value):
     return html_escape(str(value or ""))
 
 
+def clean_text(value) -> str:
+    if value is None:
+        return ""
+    s = str(value)
+    return "".join(
+        ch for ch in s
+        if ch != "\x00" and (ch >= " " or ch in "\n\t")
+    ).strip()
+
+
+def decode_bytes(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-16", "cp1251", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            if "\x00" not in text:
+                return text
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace").replace("\x00", "")
+
+
 def smtp_for_email(email, explicit_host=None, explicit_port=None):
     domain = email.rsplit("@", 1)[-1].lower()
     if explicit_host:
@@ -378,6 +399,7 @@ async def has_active_subscription(user_id):
 
 
 async def save_report(user, data):
+    data = {k: clean_text(v) for k, v in data.items()}
     priority = 1 if await has_active_subscription(user.id) else 0
     status = "Приоритетная подготовка" if priority else "Черновик подготовлен"
     async with aiosqlite.connect(DB_PATH) as db:
@@ -388,7 +410,7 @@ async def save_report(user, data):
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
         """, (
             user.id,
-            user.username or "",
+            clean_text(user.username or ""),
             data["category"],
             data["target"],
             data["details"],
@@ -451,7 +473,7 @@ def parse_email_lines(text: str):
     """Формат: email-password  или  email-password-smtp_host[-port]."""
     good, bad = [], []
     for i, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip().rstrip(",")
+        line = clean_text(raw).rstrip(",")
         if not line:
             continue
         if "-" not in line:
@@ -461,9 +483,9 @@ def parse_email_lines(text: str):
         if len(parts) < 2:
             bad.append(f"строка {i}: мало частей")
             continue
-        email = parts[0].strip()
-        password = parts[1].strip()
-        host = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+        email = clean_text(parts[0])
+        password = clean_text(parts[1])
+        host = clean_text(parts[2]) if len(parts) >= 3 and parts[2].strip() else None
         port = None
         if len(parts) >= 4 and parts[3].strip().isdigit():
             port = int(parts[3].strip())
@@ -479,6 +501,12 @@ async def add_emails(pairs, added_by):
     added, skipped = 0, 0
     async with aiosqlite.connect(DB_PATH) as db:
         for email, password, host, port in pairs:
+            email = clean_text(email)
+            password = clean_text(password)
+            host = clean_text(host or "")
+            if not email or not password:
+                skipped += 1
+                continue
             try:
                 await db.execute(
                     "INSERT INTO emails (email, password, smtp_host, smtp_port, added_by, added_at) "
@@ -488,6 +516,9 @@ async def add_emails(pairs, added_by):
                 )
                 added += 1
             except aiosqlite.IntegrityError:
+                skipped += 1
+            except (ValueError, aiosqlite.OperationalError) as e:
+                log.warning("skip email %r: %s", email, e)
                 skipped += 1
         await db.commit()
     return added, skipped
@@ -631,7 +662,7 @@ async def choose_category(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(ReportFlow.target)
 async def get_target(message: Message, state: FSMContext):
-    target = (message.text or "").strip()
+    target = clean_text(message.text or "")
     if not target or len(target) > 300:
         await message.answer("Укажите цель обращения текстом (до 300 символов).")
         return
@@ -645,7 +676,7 @@ async def get_target(message: Message, state: FSMContext):
 
 @dp.message(ReportFlow.details)
 async def get_details(message: Message, state: FSMContext):
-    details = (message.text or "").strip()
+    details = clean_text(message.text or "")
     if len(details) < 10 or len(details) > 3000:
         await message.answer("Описание должно содержать от 10 до 3000 символов.")
         return
@@ -660,7 +691,7 @@ async def get_details(message: Message, state: FSMContext):
 
 @dp.message(ReportFlow.evidence)
 async def get_evidence(message: Message, state: FSMContext):
-    evidence = (message.text or "").strip()
+    evidence = clean_text(message.text or "")
     if len(evidence) > 1000:
         await message.answer("Слишком длинный текст. Максимум 1000 символов.")
         return
@@ -905,8 +936,6 @@ async def my_reports(callback: CallbackQuery):
     await callback.answer()
 
 
-# ---------- Админ-панель ----------
-
 @dp.callback_query(F.data == "admin")
 async def admin_panel(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in ADMIN_IDS:
@@ -990,7 +1019,7 @@ async def admin_price_save(message: Message, state: FSMContext):
         await state.clear()
         await message.answer("Доступ запрещён.")
         return
-    raw = (message.text or "").strip()
+    raw = clean_text(message.text or "")
     if not raw.isdigit() or not (1 <= int(raw) <= 100000):
         await message.answer("Введите целое число от 1 до 100000. Для отмены — /cancel.")
         return
@@ -1085,7 +1114,7 @@ async def handle_document(message: Message, bot: Bot):
             reply_markup=back_to_admin(),
         )
         return
-    text = buf.getvalue().decode("utf-8", errors="replace")
+    text = decode_bytes(buf.getvalue())
     good, bad = parse_email_lines(text)
     if not good:
         await message.answer(
@@ -1126,7 +1155,7 @@ async def handle_text_emails(message: Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         await state.clear()
         return
-    text = message.text or ""
+    text = clean_text(message.text or "")
     good, bad = parse_email_lines(text)
     if not good:
         await message.answer(

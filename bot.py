@@ -439,8 +439,6 @@ async def activate_subscription(user_id, days, charge_id, amount):
     return expiry_text, True
 
 
-# ---------- Почты ----------
-
 def parse_email_lines(text: str):
     """Формат: email-password  или  email-password-smtp_host[-port]."""
     good, bad = [], []
@@ -492,8 +490,6 @@ async def emails_count():
         cur = await db.execute("SELECT COUNT(*) FROM emails")
         return (await cur.fetchone())[0]
 
-
-# ---------- SMTP ----------
 
 async def send_report_email(email_row, report_row):
     email, password, host, port, use_tls = email_row
@@ -591,8 +587,6 @@ async def worker_send_pending():
             log.exception("worker_send_pending: %s", e)
             await asyncio.sleep(30)
 
-
-# ---------- Хендлеры ----------
 
 @dp.message(CommandStart())
 async def start(message: Message):
@@ -851,4 +845,474 @@ async def successful_subscription_payment(message: Message):
 
 
 @dp.callback_query(F.data == "my_subscription")
-async def my
+async def my_subscription(callback: CallbackQuery):
+    expiry = await subscription_expiry(callback.from_user.id)
+    now = datetime.now(timezone.utc)
+    if expiry and expiry > now:
+        status = (
+            "<b>⭐ Подписка активна</b>\n"
+            f"Действует до: <b>{expiry.astimezone(timezone.utc).strftime('%d.%m.%Y %H:%M UTC')}</b>"
+        )
+    else:
+        status = "<b>Подписка не активна</b>\nВы можете выбрать тариф и оплатить его Stars."
+    await callback.message.edit_text(
+        "👤 <b>Моя подписка</b>\n\n" + status,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Выбрать тариф", callback_data="premium")],
+            [InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")],
+        ]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "my_reports")
+async def my_reports(callback: CallbackQuery):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT id, category, target, status, created_at, send_status
+            FROM reports WHERE user_id = ? ORDER BY id DESC LIMIT 10
+        """, (callback.from_user.id,))
+        rows = await cur.fetchall()
+
+    if not rows:
+        text = "📂 <b>Мои обращения</b>\n\nПока нет сохранённых черновиков."
+    else:
+        lines = ["📂 <b>Мои обращения</b>\n"]
+        for rid, cat, target, status, created, send_status in rows:
+            lines.append(
+                f"№{rid} · {escape(CATEGORIES.get(cat, cat))}\n"
+                f"Объект: {escape(target)}\n"
+                f"Статус: {escape(status)}\n"
+                f"Отправка: {escape(send_status)}\n"
+            )
+        text = "\n".join(lines)
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="home")]
+        ]),
+    )
+    await callback.answer()
+
+
+# ---------- Админ-панель ----------
+
+@dp.callback_query(F.data == "admin")
+async def admin_panel(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM reports")
+        total = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM reports WHERE status LIKE 'Черновик%'"
+        )
+        drafts = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM emails")
+        emails_total = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM emails WHERE status='free'"
+        )
+        free_total = (await cur.fetchone())[0]
+
+    await callback.message.edit_text(
+        "<b>⚙️ Панель администратора</b>\n\n"
+        f"Всего обращений: <b>{total}</b>\n"
+        f"Сохранённых черновиков: <b>{drafts}</b>\n"
+        f"Записей в базе почт: <b>{emails_total}</b>\n"
+        f"Свободных почт: <b>{free_total}</b>\n\n"
+        "Данные являются записями в локальной базе бота.",
+        reply_markup=admin_menu(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_prices")
+async def admin_prices(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    prices = {days: await get_plan_price(days) for days in SUBSCRIPTION_PLANS}
+    await callback.message.edit_text(
+        "<b>💰 Управление тарифами</b>\n\n"
+        f"7 дней: <b>{prices[7]} ⭐</b>\n"
+        f"30 дней: <b>{prices[30]} ⭐</b>\n"
+        f"90 дней: <b>{prices[90]} ⭐</b>\n\n"
+        "Выберите тариф, стоимость которого хотите изменить:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Изменить 7 дней", callback_data="price_edit:7")],
+            [InlineKeyboardButton(text="Изменить 30 дней", callback_data="price_edit:30")],
+            [InlineKeyboardButton(text="Изменить 90 дней", callback_data="price_edit:90")],
+            [InlineKeyboardButton(text="↩️ В админ-панель", callback_data="admin")],
+        ]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("price_edit:"))
+async def admin_price_edit(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    try:
+        days = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный тариф", show_alert=True)
+        return
+    if days not in SUBSCRIPTION_PLANS:
+        await callback.answer("Тариф не найден", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(price_days=days)
+    await state.set_state(AdminPriceFlow.waiting_price)
+    current = await get_plan_price(days)
+    await callback.message.edit_text(
+        f"<b>Изменение тарифа: {SUBSCRIPTION_PLANS[days]['title']}</b>\n\n"
+        f"Текущая цена: <b>{current} ⭐</b>\n"
+        "Отправьте новую цену целым числом в Stars (от 1 до 100000).\n"
+        "Для отмены отправьте /cancel."
+    )
+    await callback.answer()
+
+
+@dp.message(AdminPriceFlow.waiting_price)
+async def admin_price_save(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        await message.answer("Доступ запрещён.")
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 100000):
+        await message.answer("Введите целое число от 1 до 100000. Для отмены — /cancel.")
+        return
+    data = await state.get_data()
+    days = data.get("price_days")
+    if days not in SUBSCRIPTION_PLANS:
+        await state.clear()
+        await message.answer("Не удалось определить тариф. Откройте админ-панель заново.")
+        return
+    price = int(raw)
+    await set_plan_price(days, price)
+    await state.clear()
+    await message.answer(
+        f"✅ Цена тарифа «{SUBSCRIPTION_PLANS[days]['title']}» изменена на <b>{price} ⭐</b>.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💰 Управление тарифами", callback_data="admin_prices")],
+            [InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data == "admin_reports")
+async def admin_reports(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT id, user_id, category, target, created_at, send_status
+            FROM reports ORDER BY id DESC LIMIT 15
+        """)
+        rows = await cur.fetchall()
+
+    if not rows:
+        body = "Пока нет обращений."
+    else:
+        body = "\n\n".join(
+            f"№{r[0]} · пользователь {r[1]} · отправка: {escape(r[5])}\n"
+            f"{escape(CATEGORIES.get(r[2], r[2]))} → {escape(r[3])}\n"
+            f"{escape(r[4])}"
+            for r in rows
+        )
+    await callback.message.edit_text(
+        "<b>📋 Последние обращения</b>\n\n" + body,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="↩️ В админ-панель", callback_data="admin")],
+            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")],
+        ]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_upload_file")
+async def admin_upload_file(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    await state.clear()
+    await callback.message.edit_text(
+        "<b>📥 Загрузка почт файлом</b>\n\n"
+        "Отправьте <code>.txt</code> файл. Формат строк: <code>email-password</code>.\n"
+        "Для кастомных доменов можно <code>email-password-smtp_host-port</code>.\n\n"
+        "Для отмены — /cancel.",
+        reply_markup=back_to_admin(),
+    )
+    await callback.answer()
+
+
+@dp.message(F.document)
+async def handle_document(message: Message, bot: Bot):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    doc = message.document
+    if not doc.file_name.lower().endswith(".txt"):
+        await message.answer("Нужен .txt файл.")
+        return
+    file = await bot.get_file(doc.file_id)
+    buf = io.BytesIO()
+    await bot.download_file(file.file_path, buf)
+    text = buf.getvalue().decode("utf-8", errors="replace")
+    good, bad = parse_email_lines(text)
+    if not good:
+        await message.answer(
+            f"❌ Валидных строк не найдено.\nПроблемных: {len(bad)}",
+            reply_markup=back_to_admin(),
+        )
+        return
+    added, skipped = await add_emails(good, message.from_user.id)
+    total = await emails_count()
+    await message.answer(
+        f"✅ <b>Файл обработан</b>\n\n"
+        f"Добавлено: <b>{added}</b>\n"
+        f"Дубликатов: <b>{skipped}</b>\n"
+        f"Проблемных строк: <b>{len(bad)}</b>\n"
+        f"Всего в базе: <b>{total}</b>",
+        reply_markup=back_to_admin(),
+    )
+
+
+@dp.callback_query(F.data == "admin_upload_text")
+async def admin_upload_text(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(AdminEmailFlow.waiting_text)
+    await callback.message.edit_text(
+        "<b>✍️ Загрузка почт текстом</b>\n\n"
+        "Отправьте сообщение со строками <code>email-password</code> "
+        "(можно несколько строк в одном сообщении).\n\n"
+        "Для отмены — /cancel.",
+        reply_markup=back_to_admin(),
+    )
+    await callback.answer()
+
+
+@dp.message(AdminEmailFlow.waiting_text)
+async def handle_text_emails(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    text = message.text or ""
+    good, bad = parse_email_lines(text)
+    if not good:
+        await message.answer(
+            f"❌ Валидных строк не найдено.\nПроблемных: {len(bad)}",
+            reply_markup=back_to_admin(),
+        )
+        return
+    added, skipped = await add_emails(good, message.from_user.id)
+    total = await emails_count()
+    await state.clear()
+    await message.answer(
+        f"✅ <b>Текст обработан</b>\n\n"
+        f"Добавлено: <b>{added}</b>\n"
+        f"Дубликатов: <b>{skipped}</b>\n"
+        f"Проблемных строк: <b>{len(bad)}</b>\n"
+        f"Всего в базе: <b>{total}</b>",
+        reply_markup=back_to_admin(),
+    )
+
+
+@dp.callback_query(F.data == "admin_email_stats")
+async def admin_email_stats(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM emails")
+        total = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT COUNT(DISTINCT lower(substr(email, instr(email,'@')+1))) FROM emails"
+        )
+        domains = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT lower(substr(email, instr(email,'@')+1)) d, COUNT(*) c "
+            "FROM emails GROUP BY d ORDER BY c DESC LIMIT 10"
+        )
+        top = await cur.fetchall()
+        cur = await db.execute(
+            "SELECT status, COUNT(*) FROM emails GROUP BY status"
+        )
+        statuses = await cur.fetchall()
+    top_text = "\n".join(f"• {escape(d)} — {c}" for d, c in top) or "—"
+    stat_text = " · ".join(f"{escape(s)}: {c}" for s, c in statuses) or "—"
+    await callback.message.edit_text(
+        "<b>📊 Статистика почт</b>\n\n"
+        f"Всего: <b>{total}</b>\n"
+        f"Уникальных доменов: <b>{domains}</b>\n"
+        f"Статусы: {stat_text}\n\n"
+        "<b>Топ доменов:</b>\n" + top_text,
+        reply_markup=back_to_admin(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_free_emails")
+async def admin_free_emails(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT email, status, fail_count, last_used_at FROM emails "
+            "ORDER BY status, last_used_at NULLS FIRST LIMIT 30"
+        )
+        rows = await cur.fetchall()
+    body = "\n".join(
+        f"{escape(e)} — {escape(s)} · fail={f} · {escape(t or '—')}"
+        for e, s, f, t in rows
+    ) or "—"
+    await callback.message.edit_text(
+        "<b>📬 Почты (до 30)</b>\n\n" + body,
+        reply_markup=back_to_admin(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_send_pending")
+async def admin_send_pending(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id FROM reports WHERE send_status='pending' ORDER BY id"
+        )
+        ids = [r[0] for r in await cur.fetchall()]
+    if not ids:
+        await callback.answer("Нет ожидающих отправки", show_alert=True)
+        return
+    await callback.answer(f"Отправляю {len(ids)}...")
+    ok_n = 0
+    for rid in ids:
+        ok, err = await send_one_report(rid)
+        ok_n += int(ok)
+        await asyncio.sleep(random.uniform(20, 60))
+    await callback.message.answer(
+        f"📤 Отправлено: <b>{ok_n}</b> из <b>{len(ids)}</b>.\n"
+        "Подробности — в «Отчёты об отправке».",
+        reply_markup=back_to_admin(),
+    )
+
+
+@dp.callback_query(F.data == "admin_send_log")
+async def admin_send_log(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, send_status, sent_from, sent_at, send_error "
+            "FROM reports WHERE send_status != 'draft' ORDER BY id DESC LIMIT 30"
+        )
+        rows = await cur.fetchall()
+    body = "\n\n".join(
+        f"№{r[0]} · {escape(r[1])}\n"
+        f"почта: {escape(r[2] or '—')}\n"
+        f"время: {escape(r[3] or '—')}\n"
+        f"ошибка: {escape(r[4] or '—')}"
+        for r in rows
+    ) or "Пока нет отправок."
+    await callback.message.edit_text(
+        "<b>📨 Отчёты об отправке</b>\n\n" + body,
+        reply_markup=back_to_admin(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_clear_emails")
+async def admin_clear_emails(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    await callback.message.edit_text(
+        "⚠️ <b>Очистить всю базу почт?</b>\n\nЭто действие необратимо.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Да, очистить", callback_data="admin_clear_emails_confirm")],
+            [InlineKeyboardButton(text="↩️ Отмена", callback_data="admin")],
+        ]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_clear_emails_confirm")
+async def admin_clear_emails_confirm(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Доступ запрещён", show_alert=True)
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM emails")
+        await db.commit()
+    await callback.message.edit_text(
+        "🗑 База почт очищена.",
+        reply_markup=back_to_admin(),
+    )
+    await callback.answer("Готово")
+
+
+@dp.message(Command("cancel"))
+async def cancel_command(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Текущий сценарий отменён.",
+        reply_markup=main_menu(message.from_user.id in ADMIN_IDS),
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_command(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("Доступ запрещён.")
+        return
+    await state.clear()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM reports")
+        total = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM emails")
+        emails_total = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='free'")
+        free_total = (await cur.fetchone())[0]
+    await message.answer(
+        f"<b>⚙️ Админ-панель</b>\n"
+        f"Черновиков: {total}\n"
+        f"Почт в базе: {emails_total}\n"
+        f"Свободных: {free_total}",
+        reply_markup=admin_menu(),
+    )
+
+
+@dp.message()
+async def fallback(message: Message):
+    await message.answer(
+        "Используйте кнопки меню или команду /start.\n"
+        "Для отмены текущего действия: /cancel"
+    )
+
+
+async def main():
+    await init_db()
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    asyncio.create_task(worker_send_pending())
+    log.info("TG SECURITY CENTER запущен")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

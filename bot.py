@@ -1,12 +1,14 @@
 import asyncio
-import csv
 import io
 import logging
 import os
+import random
 import re
 from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
 
 import aiosqlite
+import aiosmtplib
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -15,7 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     Message, CallbackQuery, PreCheckoutQuery, LabeledPrice,
-    InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile,
+    InlineKeyboardMarkup, InlineKeyboardButton
 )
 from dotenv import load_dotenv
 
@@ -33,11 +35,13 @@ if not BOT_TOKEN:
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 )
-log = logging.getLogger("email_bot")
+log = logging.getLogger("tg_security_center")
 
 dp = Dispatcher()
+
+ABUSE_TO = "abuse@telegram.org"
 
 SUBSCRIPTION_PLANS = {
     7: {"price": 150, "title": "7 дней"},
@@ -45,37 +49,168 @@ SUBSCRIPTION_PLANS = {
     90: {"price": 699, "title": "90 дней"},
 }
 
+CATEGORIES = {
+    "fraud": "Мошенничество",
+    "impersonation": "Выдача себя за другого",
+    "spam": "Спам",
+    "threats": "Угрозы",
+    "privacy": "Нарушение приватности",
+    "other": "Другое",
+}
+
+REPORT_TEMPLATES = {
+    "fraud": {
+        "subject": "Report: Fraud / Scam — {report_id}",
+        "body": (
+            "Hello Telegram Trust & Safety,\n\n"
+            "I am reporting an account/channel that I believe violates Telegram's Terms of Service.\n\n"
+            "Category: Fraud / Scam\n"
+            "Target: {target}\n"
+            "Report ID: {report_id}\n\n"
+            "Details:\n{details}\n\n"
+            "Evidence:\n{evidence}\n\n"
+            "Please review and take appropriate action.\n\n"
+            "Regards,\n{from_email}\n"
+        ),
+    },
+    "impersonation": {
+        "subject": "Report: Impersonation — {report_id}",
+        "body": (
+            "Hello Telegram Trust & Safety,\n\n"
+            "I am reporting an account/channel impersonating another person or entity.\n\n"
+            "Category: Impersonation\n"
+            "Target: {target}\n"
+            "Report ID: {report_id}\n\n"
+            "Details:\n{details}\n\n"
+            "Evidence:\n{evidence}\n\n"
+            "Please review and take appropriate action.\n\n"
+            "Regards,\n{from_email}\n"
+        ),
+    },
+    "spam": {
+        "subject": "Report: Spam — {report_id}",
+        "body": (
+            "Hello Telegram Trust & Safety,\n\n"
+            "I am reporting an account/channel distributing spam.\n\n"
+            "Category: Spam\n"
+            "Target: {target}\n"
+            "Report ID: {report_id}\n\n"
+            "Details:\n{details}\n\n"
+            "Evidence:\n{evidence}\n\n"
+            "Please review and take appropriate action.\n\n"
+            "Regards,\n{from_email}\n"
+        ),
+    },
+    "threats": {
+        "subject": "Report: Threats / Harassment — {report_id}",
+        "body": (
+            "Hello Telegram Trust & Safety,\n\n"
+            "I am reporting an account/channel making threats or harassing users.\n\n"
+            "Category: Threats / Harassment\n"
+            "Target: {target}\n"
+            "Report ID: {report_id}\n\n"
+            "Details:\n{details}\n\n"
+            "Evidence:\n{evidence}\n\n"
+            "Please review and take appropriate action.\n\n"
+            "Regards,\n{from_email}\n"
+        ),
+    },
+    "privacy": {
+        "subject": "Report: Privacy Violation — {report_id}",
+        "body": (
+            "Hello Telegram Trust & Safety,\n\n"
+            "I am reporting an account/channel violating privacy.\n\n"
+            "Category: Privacy Violation\n"
+            "Target: {target}\n"
+            "Report ID: {report_id}\n\n"
+            "Details:\n{details}\n\n"
+            "Evidence:\n{evidence}\n\n"
+            "Please review and take appropriate action.\n\n"
+            "Regards,\n{from_email}\n"
+        ),
+    },
+    "other": {
+        "subject": "Report: Terms of Service Violation — {report_id}",
+        "body": (
+            "Hello Telegram Trust & Safety,\n\n"
+            "I am reporting an account/channel that I believe violates Telegram's Terms of Service.\n\n"
+            "Category: Other\n"
+            "Target: {target}\n"
+            "Report ID: {report_id}\n\n"
+            "Details:\n{details}\n\n"
+            "Evidence:\n{evidence}\n\n"
+            "Please review and take appropriate action.\n\n"
+            "Regards,\n{from_email}\n"
+        ),
+    },
+}
+
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-PAGE_SIZE = 10
+HOTMAIL_DOMAINS = {"hotmail.com", "outlook.com", "live.com", "msn.com", "hotmail.co.uk"}
 
 
-class AdminFlow(StatesGroup):
+class ReportFlow(StatesGroup):
+    target = State()
+    details = State()
+    evidence = State()
+    confirm = State()
+
+
+class AdminPriceFlow(StatesGroup):
     waiting_price = State()
-    waiting_text_emails = State()
 
 
-# ---------- Меню ----------
+class AdminEmailFlow(StatesGroup):
+    waiting_text = State()
 
-def main_menu(is_admin=False, has_access=False):
-    rows = []
-    if has_access:
-        rows.append([InlineKeyboardButton(text="📊 Статистика базы", callback_data="stats")])
-        rows.append([InlineKeyboardButton(text="📂 Список почт", callback_data="list:0")])
-        rows.append([InlineKeyboardButton(text="🔎 Поиск", callback_data="search")])
-    rows.append([InlineKeyboardButton(text="⭐ Подписка", callback_data="premium")])
-    rows.append([InlineKeyboardButton(text="👤 Моя подписка", callback_data="my_subscription")])
+
+def main_menu(is_admin=False):
+    rows = [
+        [InlineKeyboardButton(text="🔎 Подготовить обращение", callback_data="new_report")],
+        [InlineKeyboardButton(text="📂 Мои обращения", callback_data="my_reports")],
+        [InlineKeyboardButton(text="⭐ Подписка", callback_data="premium")],
+        [InlineKeyboardButton(text="👤 Моя подписка", callback_data="my_subscription")],
+    ]
     if is_admin:
-        rows.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin")])
+        rows.append([InlineKeyboardButton(text="⚙️ Панель администратора", callback_data="admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def category_menu():
+    labels = [
+        ("fraud", "💳 Мошенничество"),
+        ("impersonation", "👤 Выдача себя за другого"),
+        ("spam", "📨 Спам"),
+        ("threats", "⚠️ Угрозы"),
+        ("privacy", "🔒 Нарушение приватности"),
+        ("other", "❔ Другое"),
+    ]
+    rows = [
+        [InlineKeyboardButton(text=label, callback_data=f"cat:{key}")]
+        for key, label in labels
+    ]
+    rows.append([InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def confirm_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подготовить обращение", callback_data="confirm_report")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="cancel_report")],
+    ])
 
 
 def admin_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Последние обращения", callback_data="admin_reports")],
         [InlineKeyboardButton(text="💰 Управление тарифами", callback_data="admin_prices")],
         [InlineKeyboardButton(text="📥 Загрузить почты файлом", callback_data="admin_upload_file")],
         [InlineKeyboardButton(text="✍️ Загрузить почты текстом", callback_data="admin_upload_text")],
-        [InlineKeyboardButton(text="📊 Статистика почт", callback_data="admin_stats")],
-        [InlineKeyboardButton(text="🗑 Очистить базу почт", callback_data="admin_clear")],
+        [InlineKeyboardButton(text="📊 Статистика почт", callback_data="admin_email_stats")],
+        [InlineKeyboardButton(text="📬 Свободные почты", callback_data="admin_free_emails")],
+        [InlineKeyboardButton(text="📤 Отправить ожидающие", callback_data="admin_send_pending")],
+        [InlineKeyboardButton(text="📨 Отчёты об отправке", callback_data="admin_send_log")],
+        [InlineKeyboardButton(text="🗑 Очистить базу почт", callback_data="admin_clear_emails")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="home")],
     ])
 
@@ -86,44 +221,54 @@ def back_to_admin():
     ])
 
 
-def back_to_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")]
-    ])
-
-
-def list_menu(page, total):
-    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"list:{page-1}"))
-    if page < pages - 1:
-        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"list:{page+1}"))
-    rows = []
-    if nav:
-        rows.append(nav)
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="home")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 def escape(value):
     from html import escape as html_escape
     return html_escape(str(value or ""))
 
 
-# ---------- БД ----------
+def smtp_for_email(email, explicit_host=None, explicit_port=None):
+    domain = email.rsplit("@", 1)[-1].lower()
+    if explicit_host:
+        return explicit_host, explicit_port or 587
+    if domain in HOTMAIL_DOMAINS:
+        return "smtp-mail.outlook.com", 587
+    if domain == "gmail.com":
+        return "smtp.gmail.com", 587
+    if domain == "mail.ru":
+        return "smtp.mail.ru", 465
+    if domain == "yandex.ru":
+        return "smtp.yandex.ru", 465
+    return f"smtp.{domain}", 587
+
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            CREATE TABLE IF NOT EXISTS emails (
+            CREATE TABLE IF NOT EXISTS reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT NOT NULL UNIQUE,
-                password TEXT NOT NULL,
-                added_by INTEGER,
-                added_at TEXT NOT NULL
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                category TEXT NOT NULL,
+                target TEXT NOT NULL,
+                details TEXT NOT NULL,
+                evidence TEXT,
+                status TEXT NOT NULL DEFAULT 'Черновик подготовлен',
+                created_at TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 0
             )
         """)
+        cur = await db.execute("PRAGMA table_info(reports)")
+        rcols = {row[1] for row in await cur.fetchall()}
+        for col, ddl in (
+            ("priority", "INTEGER NOT NULL DEFAULT 0"),
+            ("sent_from", "TEXT"),
+            ("sent_at", "TEXT"),
+            ("send_status", "TEXT NOT NULL DEFAULT 'draft'"),
+            ("send_error", "TEXT"),
+        ):
+            if col not in rcols:
+                await db.execute(f"ALTER TABLE reports ADD COLUMN {col} {ddl}")
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS subscriptions (
                 user_id INTEGER PRIMARY KEY,
@@ -151,6 +296,27 @@ async def init_db():
                 paid_at TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS emails (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                password TEXT NOT NULL,
+                added_by INTEGER,
+                added_at TEXT NOT NULL
+            )
+        """)
+        cur = await db.execute("PRAGMA table_info(emails)")
+        ecols = {row[1] for row in await cur.fetchall()}
+        for col, ddl in (
+            ("smtp_host", "TEXT"),
+            ("smtp_port", "INTEGER NOT NULL DEFAULT 587"),
+            ("use_tls", "INTEGER NOT NULL DEFAULT 1"),
+            ("status", "TEXT NOT NULL DEFAULT 'free'"),
+            ("last_used_at", "TEXT"),
+            ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in ecols:
+                await db.execute(f"ALTER TABLE emails ADD COLUMN {col} {ddl}")
         await db.commit()
 
 
@@ -200,6 +366,33 @@ async def has_active_subscription(user_id):
     return bool(expiry and expiry > datetime.now(timezone.utc))
 
 
+async def save_report(user, data):
+    priority = 1 if await has_active_subscription(user.id) else 0
+    status = (
+        "Черновик подготовлен — приоритетная подготовка"
+        if priority else "Черновик подготовлен — не отправлено"
+    )
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            INSERT INTO reports
+            (user_id, username, category, target, details, evidence, status,
+             created_at, priority, send_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft')
+        """, (
+            user.id,
+            user.username or "",
+            data["category"],
+            data["target"],
+            data["details"],
+            data.get("evidence", ""),
+            status,
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            priority,
+        ))
+        await db.commit()
+        return cur.lastrowid, priority
+
+
 async def activate_subscription(user_id, days, charge_id, amount):
     now = datetime.now(timezone.utc)
     async with aiosqlite.connect(DB_PATH) as db:
@@ -238,43 +431,53 @@ async def activate_subscription(user_id, days, charge_id, amount):
             INSERT INTO star_payments
             (user_id, telegram_charge_id, days, amount, paid_at)
             VALUES (?, ?, ?, ?, ?)
-        """, (user_id, charge_id, days, amount, now.isoformat(timespec="seconds")))
+        """, (
+            user_id, charge_id, days, amount,
+            now.isoformat(timespec="seconds")
+        ))
         await db.commit()
     return expiry_text, True
 
 
-# ---------- Парсинг почт ----------
+# ---------- Почты ----------
 
-def parse_lines(text: str):
-    """Возвращает (валидные, проблемные). Каждая валидная = (email, password)."""
+def parse_email_lines(text: str):
+    """Формат: email-password  или  email-password-smtp_host[-port]."""
     good, bad = [], []
     for i, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
+        line = raw.strip().rstrip(",")
         if not line:
             continue
-        if line.endswith(","):
-            line = line[:-1].strip()
-        if ":" not in line:
-            bad.append(f"строка {i}: нет ':'")
+        if "-" not in line:
+            bad.append(f"строка {i}: нет разделителя '-'")
             continue
-        email, _, password = line.partition(":")
-        email, password = email.strip(), password.strip()
+        parts = line.split("-")
+        if len(parts) < 2:
+            bad.append(f"строка {i}: мало частей")
+            continue
+        email = parts[0].strip()
+        password = parts[1].strip()
+        host = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+        port = None
+        if len(parts) >= 4 and parts[3].strip().isdigit():
+            port = int(parts[3].strip())
         if not email or not password or not EMAIL_RE.match(email):
-            bad.append(f"строка {i}: некорректный email")
+            bad.append(f"строка {i}: некорректный email/пароль")
             continue
-        good.append((email, password))
+        h, p = smtp_for_email(email, host, port)
+        good.append((email, password, h, p))
     return good, bad
 
 
 async def add_emails(pairs, added_by):
     added, skipped = 0, 0
     async with aiosqlite.connect(DB_PATH) as db:
-        for email, password in pairs:
+        for email, password, host, port in pairs:
             try:
                 await db.execute(
-                    "INSERT INTO emails (email, password, added_by, added_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (email, password, added_by,
+                    "INSERT INTO emails (email, password, smtp_host, smtp_port, added_by, added_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (email, password, host, port, added_by,
                      datetime.now(timezone.utc).isoformat(timespec="seconds")),
                 )
                 added += 1
@@ -290,136 +493,260 @@ async def emails_count():
         return (await cur.fetchone())[0]
 
 
-async def fetch_emails(offset=0, limit=PAGE_SIZE, query=None):
-    async with aiosqlite.connect(DB_PATH) as db:
-        if query:
-            like = f"%{query.lower()}%"
-            cur = await db.execute(
-                "SELECT email, password FROM emails "
-                "WHERE lower(email) LIKE ? ORDER BY id LIMIT ? OFFSET ?",
-                (like, limit, offset),
-            )
-        else:
-            cur = await db.execute(
-                "SELECT email, password FROM emails ORDER BY id LIMIT ? OFFSET ?",
-                (limit, offset),
-            )
-        return await cur.fetchall()
+# ---------- SMTP ----------
+
+async def send_report_email(email_row, report_row):
+    email, password, host, port, use_tls = email_row
+    rid, category, target, details, evidence = report_row
+    tpl = REPORT_TEMPLATES.get(category, REPORT_TEMPLATES["other"])
+    msg = EmailMessage()
+    msg["From"] = email
+    msg["To"] = ABUSE_TO
+    msg["Subject"] = tpl["subject"].format(report_id=rid)
+    msg.set_content(tpl["body"].format(
+        report_id=rid, target=target, details=details,
+        evidence=evidence or "Not provided", from_email=email,
+    ))
+    await aiosmtplib.send(
+        msg,
+        hostname=host, port=port,
+        username=email, password=password,
+        start_tls=bool(use_tls) and port != 465,
+        use_tls=(port == 465),
+        timeout=30,
+    )
 
 
-async def search_count(query):
+async def pick_free_email():
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT COUNT(*) FROM emails WHERE lower(email) LIKE ?",
-            (f"%{query.lower()}%",),
+            "SELECT id, email, password, smtp_host, smtp_port, use_tls "
+            "FROM emails WHERE status = 'free' AND fail_count < 3 "
+            "ORDER BY fail_count ASC, last_used_at ASC NULLS FIRST LIMIT 1"
         )
-        return (await cur.fetchone())[0]
+        row = await cur.fetchone()
+    return row
 
 
-# ---------- Доступ ----------
+async def mark_email(email_id, ok):
+    async with aiosqlite.connect(DB_PATH) as db:
+        if ok:
+            await db.execute(
+                "UPDATE emails SET status='used', last_used_at=? WHERE id=?",
+                (datetime.now(timezone.utc).isoformat(timespec="seconds"), email_id),
+            )
+        else:
+            await db.execute(
+                "UPDATE emails SET fail_count = fail_count + 1, "
+                "status = CASE WHEN fail_count + 1 >= 3 THEN 'failed' ELSE status END "
+                "WHERE id=?", (email_id,),
+            )
+        await db.commit()
 
-async def user_has_access(user_id):
-    if user_id in ADMIN_IDS:
-        return True
-    return await has_active_subscription(user_id)
+
+async def send_one_report(report_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, category, target, details, evidence FROM reports WHERE id=?",
+            (report_id,),
+        )
+        report = await cur.fetchone()
+    if not report:
+        return False, "обращение не найдено"
+    email_row = await pick_free_email()
+    if not email_row:
+        return False, "нет свободных почт"
+    email_id, email, password, host, port, use_tls = email_row
+    try:
+        await send_report_email((email, password, host, port, use_tls), report)
+        ok, err = True, None
+    except Exception as e:
+        ok, err = False, str(e)
+    await mark_email(email_id, ok)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE reports SET sent_from=?, sent_at=?, send_status=?, send_error=? WHERE id=?",
+            (email if ok else None,
+             datetime.now(timezone.utc).isoformat(timespec="seconds") if ok else None,
+             "sent" if ok else "failed", err, report_id),
+        )
+        await db.commit()
+    return ok, err
 
 
-# ---------- Хендлеры: старт ----------
+async def worker_send_pending():
+    while True:
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute(
+                    "SELECT id FROM reports WHERE send_status='pending' ORDER BY id ASC LIMIT 1"
+                )
+                row = await cur.fetchone()
+            if row:
+                await send_one_report(row[0])
+                await asyncio.sleep(random.uniform(20, 60))
+            else:
+                await asyncio.sleep(15)
+        except Exception as e:
+            log.exception("worker_send_pending: %s", e)
+            await asyncio.sleep(30)
+
+
+# ---------- Хендлеры ----------
 
 @dp.message(CommandStart())
 async def start(message: Message):
     is_admin = message.from_user.id in ADMIN_IDS
-    access = await user_has_access(message.from_user.id)
-    total = await emails_count()
     await message.answer(
-        "<b>📧 Email Manager Bot</b>\n\n"
-        f"Записей в базе: <b>{total}</b>\n\n"
-        "Выберите действие:",
-        reply_markup=main_menu(is_admin, access),
+        "<b>🛡 TG SECURITY CENTER</b>\n\n"
+        "Добро пожаловать в центр подготовки обращений от <b>Defik_pizza</b>.\n\n"
+        "Проект создан исключительно для помощи людям в подготовке и подаче "
+        "обращений о реальных нарушениях правил Telegram.\n\n"
+        "<b>Важно:</b> бот помогает подготовить текст обращения и может отправить "
+        "его с одной из загруженных почт; он не гарантирует блокировку аккаунтов.",
+        reply_markup=main_menu(is_admin),
     )
 
 
 @dp.callback_query(F.data == "home")
 async def home(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    is_admin = callback.from_user.id in ADMIN_IDS
-    access = await user_has_access(callback.from_user.id)
     await callback.message.edit_text(
-        "<b>📧 Email Manager Bot</b>\n\nВыберите действие:",
-        reply_markup=main_menu(is_admin, access),
+        "<b>🛡 TG SECURITY CENTER</b>\n\nВыберите действие:",
+        reply_markup=main_menu(callback.from_user.id in ADMIN_IDS),
     )
     await callback.answer()
 
 
-# ---------- Просмотр базы (только с доступом) ----------
-
-@dp.callback_query(F.data == "stats")
-async def stats(callback: CallbackQuery):
-    if not await user_has_access(callback.from_user.id):
-        await callback.answer("Нужна подписка", show_alert=True)
-        return
-    total = await emails_count()
+@dp.callback_query(F.data == "new_report")
+async def new_report(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     await callback.message.edit_text(
-        f"<b>📊 Статистика</b>\n\nВсего записей: <b>{total}</b>",
-        reply_markup=back_to_menu(),
+        "<b>📝 Новое обращение</b>\n\nВыберите причину обращения:",
+        reply_markup=category_menu(),
     )
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("list:"))
-async def list_page(callback: CallbackQuery):
-    if not await user_has_access(callback.from_user.id):
-        await callback.answer("Нужна подписка", show_alert=True)
+@dp.callback_query(F.data.startswith("cat:"))
+async def choose_category(callback: CallbackQuery, state: FSMContext):
+    key = callback.data.split(":", 1)[1]
+    if key not in CATEGORIES:
+        await callback.answer("Неизвестная категория", show_alert=True)
         return
-    try:
-        page = int(callback.data.split(":", 1)[1])
-    except ValueError:
-        page = 0
-    total = await emails_count()
-    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-    page = max(0, min(page, pages - 1))
-    rows = await fetch_emails(offset=page * PAGE_SIZE, limit=PAGE_SIZE)
-    if not rows:
-        await callback.answer("Пусто", show_alert=True)
-        return
-    lines = [f"<b>📂 Список</b> (стр. {page+1}/{pages}, всего {total})\n"]
-    for email, password in rows:
-        lines.append(f"<code>{escape(email)}</code> — <code>{escape(password)}</code>")
-    await callback.message.edit_text("\n".join(lines), reply_markup=list_menu(page, total))
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "search")
-async def search_prompt(callback: CallbackQuery, state: FSMContext):
-    if not await user_has_access(callback.from_user.id):
-        await callback.answer("Нужна подписка", show_alert=True)
-        return
-    await state.set_state(AdminFlow.waiting_text_emails)  # переиспользуем как «поиск»
-    await state.update_data(search_mode=True)
+    await state.update_data(category=key)
+    await state.set_state(ReportFlow.target)
     await callback.message.edit_text(
-        "<b>🔎 Поиск</b>\n\nОтправьте часть email или домен.",
-        reply_markup=back_to_menu(),
+        f"<b>Категория:</b> {escape(CATEGORIES[key])}\n\n"
+        "Отправьте @username, ссылку на публичный профиль/канал "
+        "или краткое обозначение объекта обращения.\n\n"
+        "Не присылайте пароли, коды входа или чужие личные данные."
     )
     await callback.answer()
 
 
-# ---------- Подписка ----------
+@dp.message(ReportFlow.target)
+async def get_target(message: Message, state: FSMContext):
+    target = (message.text or "").strip()
+    if not target or len(target) > 300:
+        await message.answer("Укажите цель обращения текстом (до 300 символов).")
+        return
+    await state.update_data(target=target)
+    await state.set_state(ReportFlow.details)
+    await message.answer(
+        "Опишите, что произошло. Укажите только проверяемые факты "
+        "и почему вы считаете это нарушением."
+    )
+
+
+@dp.message(ReportFlow.details)
+async def get_details(message: Message, state: FSMContext):
+    details = (message.text or "").strip()
+    if len(details) < 10 or len(details) > 3000:
+        await message.answer("Описание должно содержать от 10 до 3000 символов.")
+        return
+    await state.update_data(details=details)
+    await state.set_state(ReportFlow.evidence)
+    await message.answer(
+        "При желании укажите ссылки на доказательства (до 1000 символов).\n"
+        "Если доказательств нет, отправьте «Нет»."
+    )
+
+
+@dp.message(ReportFlow.evidence)
+async def get_evidence(message: Message, state: FSMContext):
+    evidence = (message.text or "").strip()
+    if len(evidence) > 1000:
+        await message.answer("Слишком длинный текст. Максимум 1000 символов.")
+        return
+    if evidence.lower() in {"нет", "no", "-", "нету"}:
+        evidence = ""
+    await state.update_data(evidence=evidence)
+    data = await state.get_data()
+    preview = (
+        "<b>Проверьте данные обращения</b>\n\n"
+        f"<b>Категория:</b> {escape(CATEGORIES[data['category']])}\n"
+        f"<b>Объект:</b> {escape(data['target'])}\n"
+        f"<b>Описание:</b>\n{escape(data['details'])}\n"
+        f"<b>Доказательства:</b> {escape(data.get('evidence') or 'Не указаны')}\n\n"
+        "<i>После подтверждения обращение попадёт в очередь отправки.</i>"
+    )
+    await state.set_state(ReportFlow.confirm)
+    await message.answer(preview, reply_markup=confirm_menu())
+
+
+@dp.callback_query(F.data == "confirm_report", ReportFlow.confirm)
+async def confirm_report(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    report_id, priority = await save_report(callback.from_user, data)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE reports SET send_status='pending' WHERE id=?", (report_id,)
+        )
+        await db.commit()
+    await state.clear()
+    status_line = (
+        "Статус: <b>Приоритетная подготовка</b>\n\n"
+        if priority else "Статус: <b>В очереди на отправку</b>\n\n"
+    )
+    await callback.message.edit_text(
+        f"<b>✅ Черновик №{report_id} сохранён</b>\n\n"
+        + status_line +
+        "Обращение добавлено в очередь. Отправка на abuse@telegram.org "
+        "выполнится автоматически или по кнопке в админ-панели.",
+        reply_markup=main_menu(callback.from_user.id in ADMIN_IDS),
+    )
+    await callback.answer("Сохранено")
+
+
+@dp.callback_query(F.data == "cancel_report")
+async def cancel_report(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(
+        "Создание обращения отменено.",
+        reply_markup=main_menu(callback.from_user.id in ADMIN_IDS),
+    )
+    await callback.answer()
+
 
 @dp.callback_query(F.data == "premium")
 async def premium_menu(callback: CallbackQuery):
-    prices = {d: await get_plan_price(d) for d in SUBSCRIPTION_PLANS}
+    prices = {days: await get_plan_price(days) for days in SUBSCRIPTION_PLANS}
     rows = [
         [InlineKeyboardButton(
-            text=f"{SUBSCRIPTION_PLANS[d]['title']} — {prices[d]} ⭐",
-            callback_data=f"buy_sub:{d}",
+            text=f"{SUBSCRIPTION_PLANS[days]['title']} — {prices[days]} ⭐",
+            callback_data=f"buy_sub:{days}"
         )]
-        for d in (7, 30, 90)
+        for days in (7, 30, 90)
     ]
-    rows.append([InlineKeyboardButton(text="👤 Моя подписка", callback_data="my_subscription")])
-    rows.append([InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")])
+    rows.extend([
+        [InlineKeyboardButton(text="👤 Моя подписка", callback_data="my_subscription")],
+        [InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")],
+    ])
     await callback.message.edit_text(
-        "<b>⭐ Подписка</b>\n\n"
-        "Подписка открывает доступ к базе почт: просмотр, поиск, экспорт.\n\n"
+        "<b>⭐ Приоритетная подписка</b>\n\n"
+        "Подписка даёт отметку приоритетной подготовки ваших обращений. "
+        "Она не увеличивает число жалоб и не гарантирует решение Telegram.\n\n"
         "<b>Тарифы:</b>\n"
         f"• 7 дней — {prices[7]} ⭐\n"
         f"• 30 дней — {prices[30]} ⭐\n"
@@ -445,8 +772,8 @@ async def buy_subscription(callback: CallbackQuery, bot: Bot):
     await callback.answer()
     await bot.send_invoice(
         chat_id=callback.from_user.id,
-        title=f"Подписка Email Manager — {plan['title']}",
-        description="Доступ к базе почт на выбранный срок.",
+        title=f"Подписка TG SECURITY CENTER — {plan['title']}",
+        description="Приоритетная подготовка обращений на выбранный срок.",
         payload=f"security_sub:{days}:{callback.from_user.id}:{price}",
         provider_token="",
         currency="XTR",
@@ -455,8 +782,8 @@ async def buy_subscription(callback: CallbackQuery, bot: Bot):
 
 
 @dp.pre_checkout_query()
-async def process_pre_checkout(q: PreCheckoutQuery):
-    parts = (q.invoice_payload or "").split(":")
+async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    parts = (pre_checkout_query.invoice_payload or "").split(":")
     valid = False
     if len(parts) in (3, 4) and parts[0] == "security_sub":
         try:
@@ -467,389 +794,61 @@ async def process_pre_checkout(q: PreCheckoutQuery):
                 plan is not None
                 and invoice_price is not None
                 and 1 <= invoice_price <= 100000
-                and user_id == q.from_user.id
-                and q.currency == "XTR"
-                and q.total_amount == invoice_price
+                and user_id == pre_checkout_query.from_user.id
+                and pre_checkout_query.currency == "XTR"
+                and pre_checkout_query.total_amount == invoice_price
             )
         except (ValueError, TypeError):
             valid = False
-    await q.answer(
+    await pre_checkout_query.answer(
         ok=valid,
-        error_message=None if valid else "Платёж не прошёл проверку.",
+        error_message=None if valid else "Платёж не прошёл проверку. Попробуйте снова.",
     )
 
 
 @dp.message(F.successful_payment)
-async def successful_payment(message: Message):
+async def successful_subscription_payment(message: Message):
     payment = message.successful_payment
     parts = (payment.invoice_payload or "").split(":")
     if len(parts) not in (3, 4) or parts[0] != "security_sub":
-        await message.answer("Платёж получен, но тариф не распознан.")
+        await message.answer("Платёж получен, но тариф не распознан. Напишите в поддержку.")
         return
     try:
         days, payload_user_id = int(parts[1]), int(parts[2])
         invoice_price = int(parts[3]) if len(parts) == 4 else SUBSCRIPTION_PLANS.get(days, {}).get("price")
     except (ValueError, TypeError):
-        await message.answer("Не удалось определить тариф платежа.")
+        await message.answer("Не удалось определить тариф платежа. Обратитесь в поддержку.")
         return
     plan = SUBSCRIPTION_PLANS.get(days)
     if (
         not plan or invoice_price is None or payload_user_id != message.from_user.id
         or payment.currency != "XTR" or payment.total_amount != invoice_price
     ):
-        await message.answer("Платёж получен, но данные не совпали.")
+        await message.answer("Платёж получен, но данные не совпали. Обратитесь в поддержку.")
         return
     expiry_text, activated = await activate_subscription(
         message.from_user.id, days,
         payment.telegram_payment_charge_id, payment.total_amount,
     )
     if not expiry_text:
-        await message.answer("Не удалось проверить подписку.")
+        await message.answer("Не удалось проверить подписку. Обратитесь в поддержку.")
         return
     expiry = datetime.fromisoformat(expiry_text)
-    display = expiry.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+    expiry_display = expiry.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
     if activated:
         await message.answer(
             "✅ <b>Подписка активирована!</b>\n\n"
             f"Срок: <b>{days} дней</b>\n"
-            f"Действует до: <b>{display}</b>",
-            reply_markup=main_menu(
-                message.from_user.id in ADMIN_IDS, True
-            ),
+            f"Действует до: <b>{expiry_display}</b>\n\n"
+            "Новые обращения будут отмечаться как приоритетные.",
+            reply_markup=main_menu(message.from_user.id in ADMIN_IDS),
         )
     else:
         await message.answer(
             "Этот платёж уже был обработан.\n"
-            f"Подписка действует до: <b>{display}</b>."
+            f"Подписка действует до: <b>{expiry_display}</b>."
         )
 
 
 @dp.callback_query(F.data == "my_subscription")
-async def my_subscription(callback: CallbackQuery):
-    expiry = await subscription_expiry(callback.from_user.id)
-    now = datetime.now(timezone.utc)
-    if expiry and expiry > now:
-        status = (
-            "<b>⭐ Подписка активна</b>\n"
-            f"Действует до: <b>{expiry.astimezone(timezone.utc).strftime('%d.%m.%Y %H:%M UTC')}</b>"
-        )
-    else:
-        status = "<b>Подписка не активна</b>"
-    await callback.message.edit_text(
-        "👤 <b>Моя подписка</b>\n\n" + status,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⭐ Выбрать тариф", callback_data="premium")],
-            [InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")],
-        ]),
-    )
-    await callback.answer()
-
-
-# ---------- Админ-панель ----------
-
-@dp.callback_query(F.data == "admin")
-async def admin_panel(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    await state.clear()
-    total = await emails_count()
-    await callback.message.edit_text(
-        "<b>⚙️ Админ-панель</b>\n\n"
-        f"Записей в базе: <b>{total}</b>",
-        reply_markup=admin_menu(),
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "admin_stats")
-async def admin_stats(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT COUNT(*) FROM emails")
-        total = (await cur.fetchone())[0]
-        cur = await db.execute(
-            "SELECT COUNT(DISTINCT lower(substr(email, instr(email,'@')+1))) FROM emails"
-        )
-        domains = (await cur.fetchone())[0]
-        cur = await db.execute(
-            "SELECT lower(substr(email, instr(email,'@')+1)) d, COUNT(*) c "
-            "FROM emails GROUP BY d ORDER BY c DESC LIMIT 10"
-        )
-        top = await cur.fetchall()
-    top_text = "\n".join(f"• {escape(d)} — {c}" for d, c in top) or "—"
-    await callback.message.edit_text(
-        "<b>📊 Статистика почт</b>\n\n"
-        f"Всего: <b>{total}</b>\n"
-        f"Уникальных доменов: <b>{domains}</b>\n\n"
-        "<b>Топ доменов:</b>\n" + top_text,
-        reply_markup=back_to_admin(),
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "admin_clear")
-async def admin_clear(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    await callback.message.edit_text(
-        "⚠️ <b>Очистить всю базу почт?</b>\n\nЭто действие необратимо.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🗑 Да, очистить", callback_data="admin_clear_confirm")],
-            [InlineKeyboardButton(text="↩️ Отмена", callback_data="admin")],
-        ]),
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "admin_clear_confirm")
-async def admin_clear_confirm(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM emails")
-        await db.commit()
-    await callback.message.edit_text(
-        "🗑 База почт очищена.",
-        reply_markup=back_to_admin(),
-    )
-    await callback.answer("Готово")
-
-
-# ---------- Загрузка файлом ----------
-
-@dp.callback_query(F.data == "admin_upload_file")
-async def admin_upload_file(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    await state.clear()
-    await callback.message.edit_text(
-        "<b>📥 Загрузка файлом</b>\n\n"
-        "Отправьте <code>.txt</code> файл. Формат строк: <code>email:password</code>.\n"
-        "Запятые в конце строки допускаются.\n\n"
-        "Для отмены — /cancel.",
-        reply_markup=back_to_admin(),
-    )
-    await callback.answer()
-
-
-@dp.message(F.document)
-async def handle_document(message: Message, state: FSMContext, bot: Bot):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    doc = message.document
-    if not doc.file_name.lower().endswith(".txt"):
-        await message.answer("Нужен .txt файл.")
-        return
-    file = await bot.get_file(doc.file_id)
-    buf = io.BytesIO()
-    await bot.download_file(file.file_path, buf)
-    text = buf.getvalue().decode("utf-8", errors="replace")
-    good, bad = parse_lines(text)
-    if not good:
-        await message.answer(
-            f"❌ Валидных строк не найдено.\nПроблемных: {len(bad)}"
-        )
-        return
-    added, skipped = await add_emails(good, message.from_user.id)
-    total = await emails_count()
-    await message.answer(
-        f"✅ <b>Файл обработан</b>\n\n"
-        f"Добавлено: <b>{added}</b>\n"
-        f"Дубликатов: <b>{skipped}</b>\n"
-        f"Проблемных строк: <b>{len(bad)}</b>\n"
-        f"Всего в базе: <b>{total}</b>",
-        reply_markup=back_to_admin(),
-    )
-    await state.clear()
-
-
-# ---------- Загрузка текстом + поиск ----------
-
-@dp.callback_query(F.data == "admin_upload_text")
-async def admin_upload_text(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    await state.clear()
-    await state.set_state(AdminFlow.waiting_text_emails)
-    await state.update_data(search_mode=False)
-    await callback.message.edit_text(
-        "<b>✍️ Загрузка текстом</b>\n\n"
-        "Отправьте сообщение со строками <code>email:password</code> "
-        "(можно несколько строк в одном сообщении).\n\n"
-        "Для отмены — /cancel.",
-        reply_markup=back_to_admin(),
-    )
-    await callback.answer()
-
-
-@dp.message(AdminFlow.waiting_text_emails)
-async def handle_text_or_search(message: Message, state: FSMContext):
-    data = await state.get_data()
-    if data.get("search_mode"):
-        await state.clear()
-        query = (message.text or "").strip()
-        if not query:
-            await message.answer("Пустой запрос.", reply_markup=back_to_menu())
-            return
-        total = await search_count(query)
-        if not total:
-            await message.answer("Ничего не найдено.", reply_markup=back_to_menu())
-            return
-        rows = await fetch_emails(offset=0, limit=30, query=query)
-        lines = [f"<b>🔎 Найдено: {total}</b> (показано до 30)\n"]
-        for email, password in rows:
-            lines.append(f"<code>{escape(email)}</code> — <code>{escape(password)}</code>")
-        await message.answer("\n".join(lines), reply_markup=back_to_menu())
-        return
-
-    # Загрузка текстом (только админ)
-    if message.from_user.id not in ADMIN_IDS:
-        await state.clear()
-        return
-    text = message.text or ""
-    good, bad = parse_lines(text)
-    if not good:
-        await message.answer(
-            f"❌ Валидных строк не найдено.\nПроблемных: {len(bad)}"
-        )
-        return
-    added, skipped = await add_emails(good, message.from_user.id)
-    total = await emails_count()
-    await state.clear()
-    await message.answer(
-        f"✅ <b>Текст обработан</b>\n\n"
-        f"Добавлено: <b>{added}</b>\n"
-        f"Дубликатов: <b>{skipped}</b>\n"
-        f"Проблемных строк: <b>{len(bad)}</b>\n"
-        f"Всего в базе: <b>{total}</b>",
-        reply_markup=back_to_admin(),
-    )
-
-
-# ---------- Управление тарифами (как было) ----------
-
-@dp.callback_query(F.data == "admin_prices")
-async def admin_prices(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    prices = {d: await get_plan_price(d) for d in SUBSCRIPTION_PLANS}
-    await callback.message.edit_text(
-        "<b>💰 Управление тарифами</b>\n\n"
-        f"7 дней: <b>{prices[7]} ⭐</b>\n"
-        f"30 дней: <b>{prices[30]} ⭐</b>\n"
-        f"90 дней: <b>{prices[90]} ⭐</b>\n\n"
-        "Выберите тариф:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Изменить 7 дней", callback_data="price_edit:7")],
-            [InlineKeyboardButton(text="Изменить 30 дней", callback_data="price_edit:30")],
-            [InlineKeyboardButton(text="Изменить 90 дней", callback_data="price_edit:90")],
-            [InlineKeyboardButton(text="↩️ В админ-панель", callback_data="admin")],
-        ]),
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("price_edit:"))
-async def admin_price_edit(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    try:
-        days = int(callback.data.split(":", 1)[1])
-    except (ValueError, IndexError):
-        await callback.answer("Некорректный тариф", show_alert=True)
-        return
-    if days not in SUBSCRIPTION_PLANS:
-        await callback.answer("Тариф не найден", show_alert=True)
-        return
-    await state.clear()
-    await state.update_data(price_days=days)
-    await state.set_state(AdminFlow.waiting_price)
-    current = await get_plan_price(days)
-    await callback.message.edit_text(
-        f"<b>Изменение тарифа: {SUBSCRIPTION_PLANS[days]['title']}</b>\n\n"
-        f"Текущая цена: <b>{current} ⭐</b>\n"
-        "Отправьте новую цену целым числом (1–100000).\n"
-        "Для отмены — /cancel.",
-    )
-    await callback.answer()
-
-
-@dp.message(AdminFlow.waiting_price)
-async def admin_price_save(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        await state.clear()
-        await message.answer("Доступ запрещён.")
-        return
-    raw = (message.text or "").strip()
-    if not raw.isdigit() or not (1 <= int(raw) <= 100000):
-        await message.answer("Введите целое число от 1 до 100000. /cancel — отмена.")
-        return
-    data = await state.get_data()
-    days = data.get("price_days")
-    if days not in SUBSCRIPTION_PLANS:
-        await state.clear()
-        await message.answer("Не удалось определить тариф.")
-        return
-    price = int(raw)
-    await set_plan_price(days, price)
-    await state.clear()
-    await message.answer(
-        f"✅ Цена тарифа «{SUBSCRIPTION_PLANS[days]['title']}» → <b>{price} ⭐</b>.",
-        reply_markup=back_to_admin(),
-    )
-
-
-# ---------- Команды ----------
-
-@dp.message(Command("cancel"))
-async def cancel_command(message: Message, state: FSMContext):
-    await state.clear()
-    is_admin = message.from_user.id in ADMIN_IDS
-    access = await user_has_access(message.from_user.id)
-    await message.answer("Текущий сценарий отменён.", reply_markup=main_menu(is_admin, access))
-
-
-@dp.message(Command("admin"))
-async def admin_command(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        await message.answer("Доступ запрещён.")
-        return
-    await state.clear()
-    total = await emails_count()
-    await message.answer(
-        f"<b>⚙️ Админ-панель</b>\nЗаписей в базе: {total}",
-        reply_markup=admin_menu(),
-    )
-
-
-@dp.message()
-async def fallback(message: Message):
-    await message.answer(
-        "Используйте кнопки меню или команду /start.\n"
-        "Для отмены: /cancel"
-    )
-
-
-# ---------- Запуск ----------
-
-async def main():
-    await init_db()
-    bot = Bot(
-        token=BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    log.info("Email Manager Bot запущен")
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async def my

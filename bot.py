@@ -50,11 +50,20 @@ SUBSCRIPTION_PLANS = {
 }
 
 CATEGORIES = {
+    "fraud": "💳 Мошенничество",
+    "impersonation": "👤 Выдача себя за другого",
+    "spam": "📨 Спам",
+    "threats": "⚠️ Угрозы",
+    "privacy": "🔒 Нарушение приватности",
+    "other": "❔ Другое",
+}
+
+CATEGORY_SHORT = {
     "fraud": "Мошенничество",
-    "impersonation": "Выдача себя за другого",
+    "impersonation": "Имперсонация",
     "spam": "Спам",
     "threats": "Угрозы",
-    "privacy": "Нарушение приватности",
+    "privacy": "Приватность",
     "other": "Другое",
 }
 
@@ -148,6 +157,8 @@ REPORT_TEMPLATES = {
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 HOTMAIL_DOMAINS = {"hotmail.com", "outlook.com", "live.com", "msn.com", "hotmail.co.uk"}
 
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+
 
 class ReportFlow(StatesGroup):
     target = State()
@@ -166,9 +177,9 @@ class AdminEmailFlow(StatesGroup):
 
 def main_menu(is_admin=False):
     rows = [
-        [InlineKeyboardButton(text="🔎 Подготовить обращение", callback_data="new_report")],
-        [InlineKeyboardButton(text="📂 Мои обращения", callback_data="my_reports")],
-        [InlineKeyboardButton(text="⭐ Подписка", callback_data="premium")],
+        [InlineKeyboardButton(text="🛡 Подготовить обращение", callback_data="new_report")],
+        [InlineKeyboardButton(text="📂 Мои обращения", callback_data="my_reports"),
+         InlineKeyboardButton(text="⭐ Подписка", callback_data="premium")],
         [InlineKeyboardButton(text="👤 Моя подписка", callback_data="my_subscription")],
     ]
     if is_admin:
@@ -179,10 +190,10 @@ def main_menu(is_admin=False):
 def category_menu():
     labels = [
         ("fraud", "💳 Мошенничество"),
-        ("impersonation", "👤 Выдача себя за другого"),
+        ("impersonation", "👤 Имперсонация"),
         ("spam", "📨 Спам"),
         ("threats", "⚠️ Угрозы"),
-        ("privacy", "🔒 Нарушение приватности"),
+        ("privacy", "🔒 Приватность"),
         ("other", "❔ Другое"),
     ]
     rows = [
@@ -195,20 +206,20 @@ def category_menu():
 
 def confirm_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Подготовить обращение", callback_data="confirm_report")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="cancel_report")],
+        [InlineKeyboardButton(text="✅ Отправить обращение", callback_data="confirm_report")],
+        [InlineKeyboardButton(text="✏️ Изменить", callback_data="new_report"),
+         InlineKeyboardButton(text="❌ Отменить", callback_data="cancel_report")],
     ])
 
 
 def admin_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📋 Последние обращения", callback_data="admin_reports")],
-        [InlineKeyboardButton(text="💰 Управление тарифами", callback_data="admin_prices")],
-        [InlineKeyboardButton(text="📥 Загрузить почты файлом", callback_data="admin_upload_file")],
-        [InlineKeyboardButton(text="✍️ Загрузить почты текстом", callback_data="admin_upload_text")],
-        [InlineKeyboardButton(text="📊 Статистика почт", callback_data="admin_email_stats")],
+        [InlineKeyboardButton(text="💰 Тарифы", callback_data="admin_prices"),
+         InlineKeyboardButton(text="📊 Статистика почт", callback_data="admin_email_stats")],
+        [InlineKeyboardButton(text="📥 Почты файлом", callback_data="admin_upload_file"),
+         InlineKeyboardButton(text="✍️ Почты текстом", callback_data="admin_upload_text")],
         [InlineKeyboardButton(text="📬 Свободные почты", callback_data="admin_free_emails")],
-        [InlineKeyboardButton(text="📤 Отправить ожидающие", callback_data="admin_send_pending")],
         [InlineKeyboardButton(text="📨 Отчёты об отправке", callback_data="admin_send_log")],
         [InlineKeyboardButton(text="🗑 Очистить базу почт", callback_data="admin_clear_emails")],
         [InlineKeyboardButton(text="↩️ Назад", callback_data="home")],
@@ -368,10 +379,7 @@ async def has_active_subscription(user_id):
 
 async def save_report(user, data):
     priority = 1 if await has_active_subscription(user.id) else 0
-    status = (
-        "Черновик подготовлен — приоритетная подготовка"
-        if priority else "Черновик подготовлен — не отправлено"
-    )
+    status = "Приоритетная подготовка" if priority else "Черновик подготовлен"
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
             INSERT INTO reports
@@ -570,34 +578,16 @@ async def send_one_report(report_id):
     return ok, err
 
 
-async def worker_send_pending():
-    while True:
-        try:
-            async with aiosqlite.connect(DB_PATH) as db:
-                cur = await db.execute(
-                    "SELECT id FROM reports WHERE send_status='pending' ORDER BY id ASC LIMIT 1"
-                )
-                row = await cur.fetchone()
-            if row:
-                await send_one_report(row[0])
-                await asyncio.sleep(random.uniform(20, 60))
-            else:
-                await asyncio.sleep(15)
-        except Exception as e:
-            log.exception("worker_send_pending: %s", e)
-            await asyncio.sleep(30)
-
-
 @dp.message(CommandStart())
 async def start(message: Message):
     is_admin = message.from_user.id in ADMIN_IDS
     await message.answer(
-        "<b>🛡 TG SECURITY CENTER</b>\n\n"
+        "<b>🛡 TG SECURITY CENTER</b>\n"
+        + LINE + "\n"
         "Добро пожаловать в центр подготовки обращений от <b>Defik_pizza</b>.\n\n"
-        "Проект создан исключительно для помощи людям в подготовке и подаче "
-        "обращений о реальных нарушениях правил Telegram.\n\n"
-        "<b>Важно:</b> бот помогает подготовить текст обращения и может отправить "
-        "его с одной из загруженных почт; он не гарантирует блокировку аккаунтов.",
+        "Здесь можно подготовить обращение о нарушении правил Telegram "
+        "и сразу отправить его на <code>abuse@telegram.org</code> с одной из загруженных почт.\n\n"
+        "🔹 Выберите действие ниже.",
         reply_markup=main_menu(is_admin),
     )
 
@@ -606,7 +596,7 @@ async def start(message: Message):
 async def home(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
-        "<b>🛡 TG SECURITY CENTER</b>\n\nВыберите действие:",
+        "<b>🛡 TG SECURITY CENTER</b>\n" + LINE + "\nВыберите действие:",
         reply_markup=main_menu(callback.from_user.id in ADMIN_IDS),
     )
     await callback.answer()
@@ -616,7 +606,7 @@ async def home(callback: CallbackQuery, state: FSMContext):
 async def new_report(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
-        "<b>📝 Новое обращение</b>\n\nВыберите причину обращения:",
+        "<b>📝 Новое обращение</b>\n" + LINE + "\nВыберите причину обращения:",
         reply_markup=category_menu(),
     )
     await callback.answer()
@@ -631,10 +621,10 @@ async def choose_category(callback: CallbackQuery, state: FSMContext):
     await state.update_data(category=key)
     await state.set_state(ReportFlow.target)
     await callback.message.edit_text(
-        f"<b>Категория:</b> {escape(CATEGORIES[key])}\n\n"
-        "Отправьте @username, ссылку на публичный профиль/канал "
-        "или краткое обозначение объекта обращения.\n\n"
-        "Не присылайте пароли, коды входа или чужие личные данные."
+        f"<b>📝 Шаг 1 из 3</b>\n{LINE}\n"
+        f"<b>Категория:</b> {CATEGORIES[key]}\n\n"
+        "Отправьте @username, ссылку на профиль/канал или краткое обозначение объекта.\n\n"
+        "<i>Не присылайте пароли, коды входа или чужие личные данные.</i>"
     )
     await callback.answer()
 
@@ -648,8 +638,8 @@ async def get_target(message: Message, state: FSMContext):
     await state.update_data(target=target)
     await state.set_state(ReportFlow.details)
     await message.answer(
-        "Опишите, что произошло. Укажите только проверяемые факты "
-        "и почему вы считаете это нарушением."
+        "<b>📝 Шаг 2 из 3</b>\n" + LINE + "\n"
+        "Опишите, что произошло. Только проверяемые факты и почему это нарушение."
     )
 
 
@@ -662,8 +652,9 @@ async def get_details(message: Message, state: FSMContext):
     await state.update_data(details=details)
     await state.set_state(ReportFlow.evidence)
     await message.answer(
-        "При желании укажите ссылки на доказательства (до 1000 символов).\n"
-        "Если доказательств нет, отправьте «Нет»."
+        "<b>📝 Шаг 3 из 3</b>\n" + LINE + "\n"
+        "Укажите ссылки на доказательства (до 1000 символов).\n"
+        "Если доказательств нет — отправьте «Нет»."
     )
 
 
@@ -678,12 +669,13 @@ async def get_evidence(message: Message, state: FSMContext):
     await state.update_data(evidence=evidence)
     data = await state.get_data()
     preview = (
-        "<b>Проверьте данные обращения</b>\n\n"
-        f"<b>Категория:</b> {escape(CATEGORIES[data['category']])}\n"
+        "<b>🧾 Проверьте данные обращения</b>\n" + LINE + "\n"
+        f"<b>Категория:</b> {CATEGORIES[data['category']]}\n"
         f"<b>Объект:</b> {escape(data['target'])}\n"
         f"<b>Описание:</b>\n{escape(data['details'])}\n"
         f"<b>Доказательства:</b> {escape(data.get('evidence') or 'Не указаны')}\n\n"
-        "<i>После подтверждения обращение попадёт в очередь отправки.</i>"
+        "<i>После подтверждения обращение будет сразу отправлено на "
+        "abuse@telegram.org с одной из свободных почт.</i>"
     )
     await state.set_state(ReportFlow.confirm)
     await message.answer(preview, reply_markup=confirm_menu())
@@ -693,31 +685,47 @@ async def get_evidence(message: Message, state: FSMContext):
 async def confirm_report(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     report_id, priority = await save_report(callback.from_user, data)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE reports SET send_status='pending' WHERE id=?", (report_id,)
-        )
-        await db.commit()
     await state.clear()
-    status_line = (
-        "Статус: <b>Приоритетная подготовка</b>\n\n"
-        if priority else "Статус: <b>В очереди на отправку</b>\n\n"
-    )
     await callback.message.edit_text(
-        f"<b>✅ Черновик №{report_id} сохранён</b>\n\n"
-        + status_line +
-        "Обращение добавлено в очередь. Отправка на abuse@telegram.org "
-        "выполнится автоматически или по кнопке в админ-панели.",
+        "<b>📤 Отправляю обращение...</b>\n" + LINE + "\n"
+        f"Черновик №{report_id} сохранён. Ищу свободную почту и отправляю на "
+        "<code>abuse@telegram.org</code>."
+    )
+    ok, err = await send_one_report(report_id)
+    if ok:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "SELECT sent_from FROM reports WHERE id=?", (report_id,)
+            )
+            row = await cur.fetchone()
+            sent_from = row[0] if row else "—"
+        text = (
+            "<b>✅ Обращение отправлено</b>\n" + LINE + "\n"
+            f"<b>№:</b> {report_id}\n"
+            f"<b>Категория:</b> {CATEGORIES[data['category']]}\n"
+            f"<b>Получатель:</b> <code>{ABUSE_TO}</code>\n"
+            f"<b>Почта:</b> <code>{escape(sent_from)}</code>\n\n"
+            "<i>SMTP принял письмо. Telegram не даёт API-подтверждения обработки.</i>"
+        )
+    else:
+        text = (
+            "<b>⚠️ Обращение сохранено, но не отправлено</b>\n" + LINE + "\n"
+            f"<b>№:</b> {report_id}\n"
+            f"<b>Причина:</b> <code>{escape(err or 'неизвестно')}</code>\n\n"
+            "Проверьте почты в админ-панели или попробуйте позже."
+        )
+    await callback.message.edit_text(
+        text,
         reply_markup=main_menu(callback.from_user.id in ADMIN_IDS),
     )
-    await callback.answer("Сохранено")
+    await callback.answer("Готово")
 
 
 @dp.callback_query(F.data == "cancel_report")
 async def cancel_report(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
-        "Создание обращения отменено.",
+        "❌ Создание обращения отменено.",
         reply_markup=main_menu(callback.from_user.id in ADMIN_IDS),
     )
     await callback.answer()
@@ -728,7 +736,7 @@ async def premium_menu(callback: CallbackQuery):
     prices = {days: await get_plan_price(days) for days in SUBSCRIPTION_PLANS}
     rows = [
         [InlineKeyboardButton(
-            text=f"{SUBSCRIPTION_PLANS[days]['title']} — {prices[days]} ⭐",
+            text=f"⭐ {SUBSCRIPTION_PLANS[days]['title']} — {prices[days]} ⭐",
             callback_data=f"buy_sub:{days}"
         )]
         for days in (7, 30, 90)
@@ -738,13 +746,13 @@ async def premium_menu(callback: CallbackQuery):
         [InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")],
     ])
     await callback.message.edit_text(
-        "<b>⭐ Приоритетная подписка</b>\n\n"
-        "Подписка даёт отметку приоритетной подготовки ваших обращений. "
+        "<b>⭐ Приоритетная подписка</b>\n" + LINE + "\n"
+        "Подписка даёт отметку приоритетной подготовки обращений. "
         "Она не увеличивает число жалоб и не гарантирует решение Telegram.\n\n"
         "<b>Тарифы:</b>\n"
-        f"• 7 дней — {prices[7]} ⭐\n"
-        f"• 30 дней — {prices[30]} ⭐\n"
-        f"• 90 дней — {prices[90]} ⭐\n\n"
+        f"🔹 7 дней — {prices[7]} ⭐\n"
+        f"🔹 30 дней — {prices[30]} ⭐\n"
+        f"🔹 90 дней — {prices[90]} ⭐\n\n"
         "Оплата проходит внутри Telegram Stars.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
@@ -831,9 +839,9 @@ async def successful_subscription_payment(message: Message):
     expiry_display = expiry.astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
     if activated:
         await message.answer(
-            "✅ <b>Подписка активирована!</b>\n\n"
-            f"Срок: <b>{days} дней</b>\n"
-            f"Действует до: <b>{expiry_display}</b>\n\n"
+            "<b>✅ Подписка активирована!</b>\n" + LINE + "\n"
+            f"<b>Срок:</b> {days} дней\n"
+            f"<b>Действует до:</b> {expiry_display}\n\n"
             "Новые обращения будут отмечаться как приоритетные.",
             reply_markup=main_menu(message.from_user.id in ADMIN_IDS),
         )
@@ -851,12 +859,12 @@ async def my_subscription(callback: CallbackQuery):
     if expiry and expiry > now:
         status = (
             "<b>⭐ Подписка активна</b>\n"
-            f"Действует до: <b>{expiry.astimezone(timezone.utc).strftime('%d.%m.%Y %H:%M UTC')}</b>"
+            f"<b>Действует до:</b> {expiry.astimezone(timezone.utc).strftime('%d.%m.%Y %H:%M UTC')}"
         )
     else:
         status = "<b>Подписка не активна</b>\nВы можете выбрать тариф и оплатить его Stars."
     await callback.message.edit_text(
-        "👤 <b>Моя подписка</b>\n\n" + status,
+        "<b>👤 Моя подписка</b>\n" + LINE + "\n" + status,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⭐ Выбрать тариф", callback_data="premium")],
             [InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")],
@@ -869,23 +877,24 @@ async def my_subscription(callback: CallbackQuery):
 async def my_reports(callback: CallbackQuery):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
-            SELECT id, category, target, status, created_at, send_status
+            SELECT id, category, target, status, created_at, send_status, sent_from
             FROM reports WHERE user_id = ? ORDER BY id DESC LIMIT 10
         """, (callback.from_user.id,))
         rows = await cur.fetchall()
 
     if not rows:
-        text = "📂 <b>Мои обращения</b>\n\nПока нет сохранённых черновиков."
+        text = "<b>📂 Мои обращения</b>\n" + LINE + "\nПока нет сохранённых обращений."
     else:
-        lines = ["📂 <b>Мои обращения</b>\n"]
-        for rid, cat, target, status, created, send_status in rows:
+        lines = ["<b>📂 Мои обращения</b>\n" + LINE]
+        for rid, cat, target, status, created, send_status, sent_from in rows:
+            icon = "✅" if send_status == "sent" else ("⚠️" if send_status == "failed" else "📝")
             lines.append(
-                f"№{rid} · {escape(CATEGORIES.get(cat, cat))}\n"
-                f"Объект: {escape(target)}\n"
-                f"Статус: {escape(status)}\n"
-                f"Отправка: {escape(send_status)}\n"
+                f"{icon} <b>№{rid}</b> · {CATEGORY_SHORT.get(cat, cat)}\n"
+                f"   Объект: {escape(target)}\n"
+                f"   Отправка: {escape(send_status)}"
+                + (f" · {escape(sent_from)}" if sent_from else "")
             )
-        text = "\n".join(lines)
+        text = "\n\n".join(lines)
 
     await callback.message.edit_text(
         text,
@@ -907,24 +916,21 @@ async def admin_panel(callback: CallbackQuery, state: FSMContext):
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT COUNT(*) FROM reports")
         total = (await cur.fetchone())[0]
-        cur = await db.execute(
-            "SELECT COUNT(*) FROM reports WHERE status LIKE 'Черновик%'"
-        )
-        drafts = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM reports WHERE send_status='sent'")
+        sent = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM reports WHERE send_status='failed'")
+        failed = (await cur.fetchone())[0]
         cur = await db.execute("SELECT COUNT(*) FROM emails")
         emails_total = (await cur.fetchone())[0]
-        cur = await db.execute(
-            "SELECT COUNT(*) FROM emails WHERE status='free'"
-        )
+        cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='free'")
         free_total = (await cur.fetchone())[0]
 
     await callback.message.edit_text(
-        "<b>⚙️ Панель администратора</b>\n\n"
-        f"Всего обращений: <b>{total}</b>\n"
-        f"Сохранённых черновиков: <b>{drafts}</b>\n"
-        f"Записей в базе почт: <b>{emails_total}</b>\n"
-        f"Свободных почт: <b>{free_total}</b>\n\n"
-        "Данные являются записями в локальной базе бота.",
+        "<b>⚙️ Панель администратора</b>\n" + LINE + "\n"
+        f"📋 Обращений: <b>{total}</b>\n"
+        f"✅ Отправлено: <b>{sent}</b>\n"
+        f"⚠️ Ошибок: <b>{failed}</b>\n\n"
+        f"📬 Почты: <b>{emails_total}</b> (свободных: <b>{free_total}</b>)",
         reply_markup=admin_menu(),
     )
     await callback.answer()
@@ -937,11 +943,11 @@ async def admin_prices(callback: CallbackQuery):
         return
     prices = {days: await get_plan_price(days) for days in SUBSCRIPTION_PLANS}
     await callback.message.edit_text(
-        "<b>💰 Управление тарифами</b>\n\n"
-        f"7 дней: <b>{prices[7]} ⭐</b>\n"
-        f"30 дней: <b>{prices[30]} ⭐</b>\n"
-        f"90 дней: <b>{prices[90]} ⭐</b>\n\n"
-        "Выберите тариф, стоимость которого хотите изменить:",
+        "<b>💰 Управление тарифами</b>\n" + LINE + "\n"
+        f"🔹 7 дней: <b>{prices[7]} ⭐</b>\n"
+        f"🔹 30 дней: <b>{prices[30]} ⭐</b>\n"
+        f"🔹 90 дней: <b>{prices[90]} ⭐</b>\n\n"
+        "Выберите тариф:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Изменить 7 дней", callback_data="price_edit:7")],
             [InlineKeyboardButton(text="Изменить 30 дней", callback_data="price_edit:30")],
@@ -970,10 +976,10 @@ async def admin_price_edit(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminPriceFlow.waiting_price)
     current = await get_plan_price(days)
     await callback.message.edit_text(
-        f"<b>Изменение тарифа: {SUBSCRIPTION_PLANS[days]['title']}</b>\n\n"
-        f"Текущая цена: <b>{current} ⭐</b>\n"
-        "Отправьте новую цену целым числом в Stars (от 1 до 100000).\n"
-        "Для отмены отправьте /cancel."
+        f"<b>💰 Изменение тарифа: {SUBSCRIPTION_PLANS[days]['title']}</b>\n" + LINE + "\n"
+        f"Текущая цена: <b>{current} ⭐</b>\n\n"
+        "Отправьте новую цену целым числом (1–100000).\n"
+        "Для отмены — /cancel."
     )
     await callback.answer()
 
@@ -1022,13 +1028,13 @@ async def admin_reports(callback: CallbackQuery):
         body = "Пока нет обращений."
     else:
         body = "\n\n".join(
-            f"№{r[0]} · пользователь {r[1]} · отправка: {escape(r[5])}\n"
-            f"{escape(CATEGORIES.get(r[2], r[2]))} → {escape(r[3])}\n"
-            f"{escape(r[4])}"
+            f"<b>№{r[0]}</b> · user {r[1]} · {escape(r[5])}\n"
+            f"{CATEGORY_SHORT.get(r[2], r[2])} → {escape(r[3])}\n"
+            f"<i>{escape(r[4])}</i>"
             for r in rows
         )
     await callback.message.edit_text(
-        "<b>📋 Последние обращения</b>\n\n" + body,
+        "<b>📋 Последние обращения</b>\n" + LINE + "\n" + body,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="↩️ В админ-панель", callback_data="admin")],
             [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")],
@@ -1044,9 +1050,10 @@ async def admin_upload_file(callback: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await callback.message.edit_text(
-        "<b>📥 Загрузка почт файлом</b>\n\n"
+        "<b>📥 Загрузка почт файлом</b>\n" + LINE + "\n"
         "Отправьте <code>.txt</code> файл. Формат строк: <code>email-password</code>.\n"
-        "Для кастомных доменов можно <code>email-password-smtp_host-port</code>.\n\n"
+        "Для кастомных доменов: <code>email-password-smtp_host-port</code>.\n\n"
+        "⚠️ Файл до 20 МБ (лимит Telegram Bot API).\n"
         "Для отмены — /cancel.",
         reply_markup=back_to_admin(),
     )
@@ -1061,9 +1068,23 @@ async def handle_document(message: Message, bot: Bot):
     if not doc.file_name.lower().endswith(".txt"):
         await message.answer("Нужен .txt файл.")
         return
-    file = await bot.get_file(doc.file_id)
-    buf = io.BytesIO()
-    await bot.download_file(file.file_path, buf)
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        await message.answer(
+            "❌ Файл больше 20 МБ — Telegram Bot API не даёт скачать такой файл.\n"
+            "Разбей его на части или загрузи почты текстом.",
+            reply_markup=back_to_admin(),
+        )
+        return
+    try:
+        file = await bot.get_file(doc.file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file.file_path, buf)
+    except Exception as e:
+        await message.answer(
+            f"❌ Не удалось скачать файл: <code>{escape(e)}</code>",
+            reply_markup=back_to_admin(),
+        )
+        return
     text = buf.getvalue().decode("utf-8", errors="replace")
     good, bad = parse_email_lines(text)
     if not good:
@@ -1075,11 +1096,11 @@ async def handle_document(message: Message, bot: Bot):
     added, skipped = await add_emails(good, message.from_user.id)
     total = await emails_count()
     await message.answer(
-        f"✅ <b>Файл обработан</b>\n\n"
-        f"Добавлено: <b>{added}</b>\n"
-        f"Дубликатов: <b>{skipped}</b>\n"
-        f"Проблемных строк: <b>{len(bad)}</b>\n"
-        f"Всего в базе: <b>{total}</b>",
+        "<b>✅ Файл обработан</b>\n" + LINE + "\n"
+        f"➕ Добавлено: <b>{added}</b>\n"
+        f"🔁 Дубликатов: <b>{skipped}</b>\n"
+        f"⚠️ Проблемных строк: <b>{len(bad)}</b>\n"
+        f"📬 Всего в базе: <b>{total}</b>",
         reply_markup=back_to_admin(),
     )
 
@@ -1092,9 +1113,8 @@ async def admin_upload_text(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(AdminEmailFlow.waiting_text)
     await callback.message.edit_text(
-        "<b>✍️ Загрузка почт текстом</b>\n\n"
-        "Отправьте сообщение со строками <code>email-password</code> "
-        "(можно несколько строк в одном сообщении).\n\n"
+        "<b>✍️ Загрузка почт текстом</b>\n" + LINE + "\n"
+        "Отправьте строки <code>email-password</code> (можно несколько).\n\n"
         "Для отмены — /cancel.",
         reply_markup=back_to_admin(),
     )
@@ -1118,11 +1138,11 @@ async def handle_text_emails(message: Message, state: FSMContext):
     total = await emails_count()
     await state.clear()
     await message.answer(
-        f"✅ <b>Текст обработан</b>\n\n"
-        f"Добавлено: <b>{added}</b>\n"
-        f"Дубликатов: <b>{skipped}</b>\n"
-        f"Проблемных строк: <b>{len(bad)}</b>\n"
-        f"Всего в базе: <b>{total}</b>",
+        "<b>✅ Текст обработан</b>\n" + LINE + "\n"
+        f"➕ Добавлено: <b>{added}</b>\n"
+        f"🔁 Дубликатов: <b>{skipped}</b>\n"
+        f"⚠️ Проблемных строк: <b>{len(bad)}</b>\n"
+        f"📬 Всего в базе: <b>{total}</b>",
         reply_markup=back_to_admin(),
     )
 
@@ -1144,17 +1164,15 @@ async def admin_email_stats(callback: CallbackQuery):
             "FROM emails GROUP BY d ORDER BY c DESC LIMIT 10"
         )
         top = await cur.fetchall()
-        cur = await db.execute(
-            "SELECT status, COUNT(*) FROM emails GROUP BY status"
-        )
+        cur = await db.execute("SELECT status, COUNT(*) FROM emails GROUP BY status")
         statuses = await cur.fetchall()
     top_text = "\n".join(f"• {escape(d)} — {c}" for d, c in top) or "—"
     stat_text = " · ".join(f"{escape(s)}: {c}" for s, c in statuses) or "—"
     await callback.message.edit_text(
-        "<b>📊 Статистика почт</b>\n\n"
-        f"Всего: <b>{total}</b>\n"
-        f"Уникальных доменов: <b>{domains}</b>\n"
-        f"Статусы: {stat_text}\n\n"
+        "<b>📊 Статистика почт</b>\n" + LINE + "\n"
+        f"📬 Всего: <b>{total}</b>\n"
+        f"🌐 Доменов: <b>{domains}</b>\n"
+        f"📌 Статусы: {stat_text}\n\n"
         "<b>Топ доменов:</b>\n" + top_text,
         reply_markup=back_to_admin(),
     )
@@ -1173,40 +1191,14 @@ async def admin_free_emails(callback: CallbackQuery):
         )
         rows = await cur.fetchall()
     body = "\n".join(
-        f"{escape(e)} — {escape(s)} · fail={f} · {escape(t or '—')}"
+        f"• {escape(e)} — <b>{escape(s)}</b> · fail={f} · {escape(t or '—')}"
         for e, s, f, t in rows
     ) or "—"
     await callback.message.edit_text(
-        "<b>📬 Почты (до 30)</b>\n\n" + body,
+        "<b>📬 Почты (до 30)</b>\n" + LINE + "\n" + body,
         reply_markup=back_to_admin(),
     )
     await callback.answer()
-
-
-@dp.callback_query(F.data == "admin_send_pending")
-async def admin_send_pending(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        await callback.answer("Доступ запрещён", show_alert=True)
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "SELECT id FROM reports WHERE send_status='pending' ORDER BY id"
-        )
-        ids = [r[0] for r in await cur.fetchall()]
-    if not ids:
-        await callback.answer("Нет ожидающих отправки", show_alert=True)
-        return
-    await callback.answer(f"Отправляю {len(ids)}...")
-    ok_n = 0
-    for rid in ids:
-        ok, err = await send_one_report(rid)
-        ok_n += int(ok)
-        await asyncio.sleep(random.uniform(20, 60))
-    await callback.message.answer(
-        f"📤 Отправлено: <b>{ok_n}</b> из <b>{len(ids)}</b>.\n"
-        "Подробности — в «Отчёты об отправке».",
-        reply_markup=back_to_admin(),
-    )
 
 
 @dp.callback_query(F.data == "admin_send_log")
@@ -1221,14 +1213,14 @@ async def admin_send_log(callback: CallbackQuery):
         )
         rows = await cur.fetchall()
     body = "\n\n".join(
-        f"№{r[0]} · {escape(r[1])}\n"
-        f"почта: {escape(r[2] or '—')}\n"
-        f"время: {escape(r[3] or '—')}\n"
-        f"ошибка: {escape(r[4] or '—')}"
+        f"<b>№{r[0]}</b> · {escape(r[1])}\n"
+        f"   почта: {escape(r[2] or '—')}\n"
+        f"   время: {escape(r[3] or '—')}\n"
+        f"   ошибка: {escape(r[4] or '—')}"
         for r in rows
     ) or "Пока нет отправок."
     await callback.message.edit_text(
-        "<b>📨 Отчёты об отправке</b>\n\n" + body,
+        "<b>📨 Отчёты об отправке</b>\n" + LINE + "\n" + body,
         reply_markup=back_to_admin(),
     )
     await callback.answer()
@@ -1240,7 +1232,7 @@ async def admin_clear_emails(callback: CallbackQuery):
         await callback.answer("Доступ запрещён", show_alert=True)
         return
     await callback.message.edit_text(
-        "⚠️ <b>Очистить всю базу почт?</b>\n\nЭто действие необратимо.",
+        "⚠️ <b>Очистить всю базу почт?</b>\n" + LINE + "\nЭто действие необратимо.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🗑 Да, очистить", callback_data="admin_clear_emails_confirm")],
             [InlineKeyboardButton(text="↩️ Отмена", callback_data="admin")],
@@ -1287,10 +1279,9 @@ async def admin_command(message: Message, state: FSMContext):
         cur = await db.execute("SELECT COUNT(*) FROM emails WHERE status='free'")
         free_total = (await cur.fetchone())[0]
     await message.answer(
-        f"<b>⚙️ Админ-панель</b>\n"
-        f"Черновиков: {total}\n"
-        f"Почт в базе: {emails_total}\n"
-        f"Свободных: {free_total}",
+        f"<b>⚙️ Админ-панель</b>\n" + LINE + "\n"
+        f"📋 Обращений: {total}\n"
+        f"📬 Почты: {emails_total} (свободных: {free_total})",
         reply_markup=admin_menu(),
     )
 
@@ -1309,7 +1300,6 @@ async def main():
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    asyncio.create_task(worker_send_pending())
     log.info("TG SECURITY CENTER запущен")
     await dp.start_polling(bot)
 

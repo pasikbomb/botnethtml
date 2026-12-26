@@ -158,9 +158,6 @@ REPORT_TEMPLATES = {
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 
-# ---------- SMTP-маршрутизация ----------
-
-# Microsoft-домены (все региональные варианты)
 MS_DOMAINS = {
     "hotmail.com", "outlook.com", "live.com", "msn.com",
     "hotmail.co.uk", "hotmail.it", "live.it", "outlook.it",
@@ -295,9 +292,8 @@ ZOHO_DOMAINS = {"zoho.com", "zohomail.com"}
 RAMBLER_DOMAINS = {"rambler.ru", "lenta.ru", "ro.ru", "autorambler.ru", "myrambler.ru", "r0.ru"}
 META_DOMAINS = {"facebook.com", "fb.com", "instagram.com"}
 SEZNAM_DOMAINS = {"seznam.cz", "email.cz", "post.cz"}
-MAILCOM_DOMAINS = {"mail.com", "email.com", "usa.com", "myself.com", "consultant.com", "accountant.com", "engineer.com", "doctor.com", "lawyer.com", "techie.com", "programmer.net", "cheerful.com", "safrica.com", "africa.com", "asia.com", "europe.com", "post.com", "gardener.com", "artlover.com", "contractor.net", "technologist.com", "realestate.com", "snake.com", "quiz.com", "games.com", "music.com", "sports.com", "travel.com", "finance.com", "career.com", "fitness.com", "cooking.com", "hobby.com", "science.com", "tech.com", "business.com", "shop.com", "news.com", "blog.com", "photo.com", "video.com", "film.com", "book.com", "auto.com", "moto.com", "bike.com", "run.com", "swim.com", "ski.com", "surf.com", "dance.com", "sing.com", "play.com", "work.com", "home.com", "family.com", "kids.com", "pet.com", "dog.com", "cat.com", "fish.com", "bird.com", "horse.com", "farm.com", "garden.com", "cook.com", "bake.com", "brew.com", "wine.com", "beer.com", "tea.com", "coffee.com", "food.com", "pizza.com", "burger.com", "sushi.com", "cake.com", "candy.com", "chocolate.com", "fruit.com", "veg.com", "meat.com", "bread.com", "milk.com", "cheese.com", "butter.com", "egg.com", "sugar.com", "salt.com", "pepper.com", "spice.com", "herb.com", "oil.com", "vinegar.com", "sauce.com", "soup.com", "salad.com", "sandwich.com", "burger.net", "pizza.net", "sushi.net", "taco.net", "pasta.net", "noodle.net", "rice.net", "bean.net", "corn.net", "wheat.net", "rye.net", "oat.net", "barley.net", "malt.net", "hop.net", "grape.net", "apple.net", "pear.net", "plum.net", "peach.net", "cherry.net", "berry.net", "melon.net", "kiwi.net", "mango.net", "lemon.net", "lime.net", "orange.net", "banana.net", "pineapple.net", "coconut.net", "almond.net", "walnut.net", "pecan.net", "cashew.net", "pistachio.net", "hazelnut.net", "peanut.net"}
+MAILCOM_DOMAINS = {"mail.com", "email.com", "usa.com", "myself.com", "consultant.com", "accountant.com", "engineer.com", "doctor.com", "lawyer.com", "techie.com", "programmer.net"}
 
-# Сводная таблица: domain -> (host, port, use_tls)
 SMTP_ROUTES = {}
 for d in MS_DOMAINS:
     SMTP_ROUTES[d] = ("smtp-mail.outlook.com", 587, True)
@@ -328,12 +324,6 @@ for d in SEZNAM_DOMAINS:
 for d in MAILCOM_DOMAINS:
     SMTP_ROUTES[d] = ("smtp.mail.com", 587, True)
 
-# Домены, которые требуют OAuth2 / app password и не пройдут по обычному паролю
-OAUTH_REQUIRED_DOMAINS = MS_DOMAINS | GMAIL_DOMAINS | YAHOO_DOMAINS | ICLOUD_DOMAINS
-
-# Домены, которые точно не поддерживают basic auth
-NO_BASIC_AUTH_DOMAINS = {"gmail.com", "googlemail.com"} | MS_DOMAINS | YAHOO_DOMAINS | ICLOUD_DOMAINS
-
 
 def smtp_for_email(email, explicit_host=None, explicit_port=None):
     domain = email.rsplit("@", 1)[-1].lower()
@@ -341,18 +331,16 @@ def smtp_for_email(email, explicit_host=None, explicit_port=None):
         return explicit_host, explicit_port or 587, True
     if domain in SMTP_ROUTES:
         return SMTP_ROUTES[domain]
-    # fallback по префиксу для региональных Microsoft-доменов
     if domain.startswith(("hotmail.", "outlook.", "live.", "msn.")):
         return "smtp-mail.outlook.com", 587, True
     return f"smtp.{domain}", 587, True
 
 
 def classify_smtp_error(exc) -> tuple[str, bool]:
-    """Возвращает (код_ошибки, можно_ли_ретраить)."""
     text = str(exc).lower()
     if isinstance(exc, socket.gaierror) or "name or service not known" in text or "nodename nor servname" in text or "getaddrinfo failed" in text:
         return ("dns", False)
-    if isinstance(exc, aiosmtplib.SMTPAuthenticationError) or "authentication" in text or "auth" in text and "failed" in text:
+    if isinstance(exc, aiosmtplib.SMTPAuthenticationError) or "authentication" in text or ("auth" in text and "failed" in text):
         return ("auth", False)
     if "app password" in text or "application-specific" in text or "oauth" in text or "basic authentication" in text or "login denied" in text:
         return ("auth_oauth", False)
@@ -667,7 +655,6 @@ async def activate_subscription(user_id, days, charge_id, amount):
 
 
 def parse_email_lines(text: str):
-    """Формат: email-password  или  email-password-smtp_host[-port]."""
     good, bad = [], []
     for i, raw in enumerate(text.splitlines(), start=1):
         line = clean_text(raw).rstrip(",")
@@ -727,8 +714,10 @@ async def emails_count():
         return (await cur.fetchone())[0]
 
 
-async def send_report_email(email_row, report_row):
+async def send_report_email(email_row, report_row, port_override=None):
     email, password, host, port, use_tls = email_row
+    if port_override:
+        port = port_override
     rid, category, target, details, evidence = report_row
     tpl = REPORT_TEMPLATES.get(category, REPORT_TEMPLATES["other"])
     msg = EmailMessage()
@@ -745,8 +734,29 @@ async def send_report_email(email_row, report_row):
         username=email, password=password,
         start_tls=bool(use_tls) and port != 465,
         use_tls=(port == 465),
-        timeout=30,
+        timeout=60,
     )
+
+
+async def send_report_email_with_retry(email_row, report_row):
+    email, password, host, port, use_tls = email_row
+    last_exc = None
+    alt_port = 465 if port == 587 else (587 if port == 465 else None)
+    attempts = [(port, 0), (alt_port, 1), (port, 2)] if alt_port else [(port, 0), (port, 1), (port, 2)]
+    for p, i in attempts:
+        if p is None:
+            continue
+        try:
+            await send_report_email((email, password, host, p, use_tls), report_row)
+            return
+        except Exception as e:
+            code, retryable = classify_smtp_error(e)
+            last_exc = e
+            log.warning("smtp attempt %s port=%s code=%s err=%s", i + 1, p, code, e)
+            if not retryable:
+                raise
+            await asyncio.sleep(random.uniform(3, 10))
+    raise last_exc
 
 
 async def pick_free_email():
@@ -791,13 +801,12 @@ async def send_one_report(report_id):
         return False, "нет свободных почт", "no_email"
     email_id, email, password, host, port, use_tls = email_row
     try:
-        await send_report_email((email, password, host, port, use_tls), report)
+        await send_report_email_with_retry((email, password, host, port, use_tls), report)
         ok, err, code = True, None, None
     except Exception as e:
         ok = False
         code, retryable = classify_smtp_error(e)
         err = f"{code}: {e}"
-        # если ошибка необратимая (dns/auth/tls), сразу помечаем почту failed
         if not retryable:
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(
@@ -806,7 +815,7 @@ async def send_one_report(report_id):
                     (err, code, email_id),
                 )
                 await db.commit()
-            email_id = None  # mark_email не вызываем
+            email_id = None
     if email_id is not None:
         await mark_email(email_id, ok, code, err)
     async with aiosqlite.connect(DB_PATH) as db:
